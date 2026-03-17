@@ -154,14 +154,6 @@ pub fn make_cnot_rules(num_qubits: usize) -> Vec<Rewrite<QuantumCircuit, ()>> {
             "(seq (cnot ?a ?b) (seq (cnot ?b ?c) (cnot ?a ?b)))" =>
             "(seq (cnot ?b ?c) (cnot ?a ?c))"),
 
-        // ===== R9: CNOT Commutation (same-target, same-control) =====
-        rw!("cnot-commute-same-target";
-            "(seq (cnot ?a ?c) (cnot ?b ?c))" =>
-            "(seq (cnot ?b ?c) (cnot ?a ?c))"),
-        rw!("cnot-commute-same-control";
-            "(seq (cnot ?a ?b) (cnot ?a ?c))" =>
-            "(seq (cnot ?a ?c) (cnot ?a ?b))"),
-
         // ===== R7: CNOT Reversal (with Hadamards) =====
         rw!("cnot-reverse";
             "(seq (h ?a) (seq (h ?b) (seq (cnot ?a ?b) (seq (h ?a) (h ?b)))))" =>

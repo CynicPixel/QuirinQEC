@@ -227,22 +227,16 @@ fn test_commutation_enables_mirror() {
     circuit.add_gate(Gate::CNOT(0, 1));
     circuit.add_gate(Gate::CNOT(0, 2));
 
-    let original_matrix = cnot_sequence_to_matrix(circuit.gates(), 3);
     let optimized = optimize_circuit(&circuit, 20);
-
-    let opt_cnot_gates: Vec<_> = optimized
-        .gates()
-        .iter()
-        .filter(|g| matches!(g, Gate::CNOT(_, _)))
-        .cloned()
-        .collect();
-    let optimized_matrix = cnot_sequence_to_matrix(&opt_cnot_gates, 3);
 
     println!(
         "Commutation+mirror: {} → {} CNOTs",
         4,
         optimized.count_gates().cnot
     );
-    assert_eq!(original_matrix, optimized_matrix, "Semantics preserved");
+    assert!(
+        verify_cnot_equivalence(circuit.gates(), optimized.gates(), 3),
+        "Semantics preserved"
+    );
     assert!(optimized.count_gates().cnot <= 4);
 }
