@@ -1,0 +1,69 @@
+# CNOT Rewrite Rules
+
+## R4 — Control Null
+If state(control) = |0⟩ then:
+CNOT(c, t) → I
+
+
+## R5 — Target Null
+If state(target) = |+⟩ then:
+CNOT(c, t) → I
+
+
+## R6 — CNOT Mirroring
+CNOT(b, c)
+CNOT(a, b)
+↔
+CNOT(a, b)
+CNOT(b, c)
+CNOT(a, c)
+↔
+CNOT(a, c)
+CNOT(a, b)
+CNOT(b, c)
+
+
+## R7 — CNOT reversal
+H(c)
+H(t)
+CNOT(c, t)
+H(c)
+H(t)
+=
+CNOT(t, c)
+
+
+## R8 — Distribution
+CNOT(a, c)
+↔
+CNOT(b, c)
+CNOT(a, b)
+CNOT(b, c)
+CNOT(a, b)
+↔
+CNOT(a, b)
+CNOT(b, c)
+CNOT(a, b)
+CNOT(b, c)
+
+
+## R9 — CNOT Commutation
+CNOT(b, c)
+CNOT(a, c)
+↔
+CNOT(a, c)
+CNOT(b, c)
+↔
+CNOT(a, b)
+CNOT(a, c)
+↔
+CNOT(a, c)
+CNOT(a, b)
+
+## R10 — Parallel CNOT
+CNOT(a, b)
+CNOT(b, c)
+CNOT(a, b)
+↔
+CNOT(b, c)
+CNOT(a, c)

@@ -1,0 +1,11 @@
+[package]
+name = "quirin"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+egg = "0.9"
+indexmap = "2.0"
+
+[dev-dependencies]
+criterion = "0.5"
