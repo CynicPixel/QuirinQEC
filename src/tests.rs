@@ -240,3 +240,65 @@ fn test_commutation_enables_mirror() {
     );
     assert!(optimized.count_gates().cnot <= 4);
 }
+
+#[test]
+fn test_8qubit_egg_reduces_cnots() {
+    // Build the [8,3,3] circuit and verify that egg (Stage 1) alone
+    // produces a non-zero CNOT reduction via R6 rules.
+    let mut circuit = Circuit::new(8);
+
+    // Phase 0
+    circuit.add_gate(Gate::CNOT(5, 4));
+    circuit.add_gate(Gate::CNOT(6, 4));
+    circuit.add_gate(Gate::CNOT(7, 4));
+
+    // Phase 1
+    circuit.add_gate(Gate::CNOT(4, 0));
+    circuit.add_gate(Gate::CNOT(5, 0));
+    circuit.add_gate(Gate::CNOT(7, 0));
+    circuit.add_gate(Gate::H(0));
+    circuit.add_gate(Gate::CNOT(0, 5));
+    circuit.add_gate(Gate::CNOT(0, 6));
+    circuit.add_gate(Gate::CNOT(0, 4));
+
+    // Phase 2
+    circuit.add_gate(Gate::CNOT(4, 1));
+    circuit.add_gate(Gate::CNOT(7, 1));
+    circuit.add_gate(Gate::CNOT(6, 1));
+    circuit.add_gate(Gate::H(1));
+    circuit.add_gate(Gate::CNOT(1, 4));
+    circuit.add_gate(Gate::CNOT(1, 7));
+    circuit.add_gate(Gate::CNOT(1, 5));
+
+    // Phase 3
+    circuit.add_gate(Gate::CNOT(1, 2));
+    circuit.add_gate(Gate::CNOT(4, 2));
+    circuit.add_gate(Gate::CNOT(6, 2));
+    circuit.add_gate(Gate::H(2));
+    circuit.add_gate(Gate::CNOT(2, 4));
+    circuit.add_gate(Gate::CNOT(2, 6));
+    circuit.add_gate(Gate::CNOT(2, 7));
+
+    // Phase 4
+    circuit.add_gate(Gate::CNOT(5, 3));
+    circuit.add_gate(Gate::CNOT(2, 3));
+    circuit.add_gate(Gate::CNOT(4, 3));
+    circuit.add_gate(Gate::H(3));
+    circuit.add_gate(Gate::CNOT(3, 5));
+    circuit.add_gate(Gate::CNOT(3, 6));
+    circuit.add_gate(Gate::CNOT(3, 7));
+
+    let original_cnots = circuit.count_gates().cnot;
+    assert_eq!(original_cnots, 27);
+
+    // Run egg only (no GF(2) synthesis)
+    let egg_optimized = optimize_with_egg(&circuit, 15);
+    let egg_cnots = egg_optimized.count_gates().cnot;
+
+    println!("[8,3,3] egg-only: {} → {} CNOTs", original_cnots, egg_cnots);
+    assert!(
+        egg_cnots < original_cnots,
+        "Egg should reduce CNOTs via R6 rules, got {} (no reduction)",
+        egg_cnots
+    );
+}

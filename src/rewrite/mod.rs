@@ -49,64 +49,6 @@ impl CostFunction<QuantumCircuit> for CnotCost {
     }
 }
 
-// ── Custom Applier: R8 Distribution ─────────────────────────────────────────
-//
-// CX(a,c) → CX(b,c) CX(a,b) CX(b,c) CX(a,b)  for each valid intermediate b.
-//
-// This cannot be expressed as a plain rw!() because the intermediate qubit b
-// does not appear in the LHS pattern — it is a new qubit drawn from the
-// circuit's qubit set.  We use a custom Applier that iterates over all
-// candidate b values and builds the expansion for each.
-struct R8Applier {
-    a: Var,
-    c: Var,
-    num_qubits: usize,
-}
-
-impl Applier<QuantumCircuit, ()> for R8Applier {
-    fn apply_one(
-        &self,
-        egraph: &mut EGraph<QuantumCircuit, ()>,
-        eclass: Id,
-        subst: &Subst,
-        _searcher_ast: Option<&PatternAst<QuantumCircuit>>,
-        _rule_name: Symbol,
-    ) -> Vec<Id> {
-        let a_id = subst[self.a];
-        let c_id = subst[self.c];
-        let mut added = Vec::new();
-
-        for b_val in 0..self.num_qubits as i32 {
-            // Look up (or create) the Qubit(b) node in the e-graph.
-            let b_id = egraph.add(QuantumCircuit::Qubit(b_val));
-
-            // Skip if b is the same e-class as a or c (would create CX(a,a)).
-            if egraph.find(b_id) == egraph.find(a_id)
-                || egraph.find(b_id) == egraph.find(c_id)
-            {
-                continue;
-            }
-
-            // Build: seq(CX(b,c), seq(CX(a,b), seq(CX(b,c), CX(a,b))))
-            let cx_bc1 = egraph.add(QuantumCircuit::CNOT([b_id, c_id]));
-            let cx_ab1 = egraph.add(QuantumCircuit::CNOT([a_id, b_id]));
-            let cx_bc2 = egraph.add(QuantumCircuit::CNOT([b_id, c_id]));
-            let cx_ab2 = egraph.add(QuantumCircuit::CNOT([a_id, b_id]));
-
-            let s3  = egraph.add(QuantumCircuit::Seq([cx_bc2, cx_ab2]));
-            let s2  = egraph.add(QuantumCircuit::Seq([cx_ab1, s3]));
-            let exp = egraph.add(QuantumCircuit::Seq([cx_bc1, s2]));
-
-            // Merge the expansion into the e-class of the original CX(a,c).
-            let did_union = egraph.union(eclass, exp);
-            if did_union {
-                added.push(eclass);
-            }
-        }
-        added
-    }
-}
-
 /// Generate CNOT-specific rewrite rules.
 ///
 /// Rule set includes:
@@ -115,11 +57,8 @@ impl Applier<QuantumCircuit, ()> for R8Applier {
 ///  - R6/R10: CNOT mirror (3→2 reduction)
 ///  - R7: CNOT reversal through Hadamards
 ///  - R9: CNOT commutation (same-control, same-target, and disjoint)
-///  - R8: CNOT distribution (expansion, enables telescoping cancellations)
-///
-/// `num_qubits` is needed for R8, which must enumerate all candidate
-/// intermediate qubits when expanding CX(a,c) → CX(b,c) CX(a,b) CX(b,c) CX(a,b).
-pub fn make_cnot_rules(num_qubits: usize) -> Vec<Rewrite<QuantumCircuit, ()>> {
+///  - CNOT-H commutation (disjoint qubits)
+pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
     // Parse variable names used in conditional and custom appliers.
     let va: Var = "?a".parse().unwrap();
     let vb: Var = "?b".parse().unwrap();
@@ -153,6 +92,15 @@ pub fn make_cnot_rules(num_qubits: usize) -> Vec<Rewrite<QuantumCircuit, ()>> {
         rw!("cnot-mirror-reduce-r";
             "(seq (cnot ?a ?b) (seq (cnot ?b ?c) (cnot ?a ?b)))" =>
             "(seq (cnot ?b ?c) (cnot ?a ?c))"),
+
+        // ===== R6: CNOT Mirroring — distinct gates (3→2) =====
+        // Form B: CX(a,b) CX(b,c) CX(a,c) → CX(b,c) CX(a,b)
+        rw!("r6-reduce-formB-l";
+            "(seq (seq (cnot ?a ?b) (cnot ?b ?c)) (cnot ?a ?c))" =>
+            "(seq (cnot ?b ?c) (cnot ?a ?b))"),
+        rw!("r6-reduce-formB-r";
+            "(seq (cnot ?a ?b) (seq (cnot ?b ?c) (cnot ?a ?c)))" =>
+            "(seq (cnot ?b ?c) (cnot ?a ?b))"),
 
         // ===== R7: CNOT Reversal (with Hadamards) =====
         rw!("cnot-reverse";
@@ -188,18 +136,45 @@ pub fn make_cnot_rules(num_qubits: usize) -> Vec<Rewrite<QuantumCircuit, ()>> {
         rules.push(disjoint_rule);
     }
 
-    // ===== R8: Distribution (expansion) =====
-    // CX(a,c) → CX(b,c) CX(a,b) CX(b,c) CX(a,b)
-    // The intermediate qubit b is not in the LHS, so this cannot be written
-    // as a rw!() macro. R8Applier iterates over all valid b ∈ 0..num_qubits.
+    // ===== CNOT-H Commutation (disjoint qubits) =====
+    // CX(a,b) H(c) commutes when c ∉ {a, b}
     {
-        let r8_rule = Rewrite::new(
-            "cnot-distribute-expand",
-            "(cnot ?a ?c)".parse::<Pattern<QuantumCircuit>>().unwrap(),
-            R8Applier { a: va, c: vc, num_qubits },
+        let cnot_h_fwd = Rewrite::new(
+            "cnot-h-commute",
+            "(seq (cnot ?a ?b) (h ?c))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    let a = egraph.find(subst[va]);
+                    let b = egraph.find(subst[vb]);
+                    let c = egraph.find(subst[vc]);
+                    a != c && b != c
+                },
+                applier: "(seq (h ?c) (cnot ?a ?b))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
         ).unwrap();
-        rules.push(r8_rule);
+        rules.push(cnot_h_fwd);
+
+        let cnot_h_rev = Rewrite::new(
+            "h-cnot-commute",
+            "(seq (h ?c) (cnot ?a ?b))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    let a = egraph.find(subst[va]);
+                    let b = egraph.find(subst[vb]);
+                    let c = egraph.find(subst[vc]);
+                    a != c && b != c
+                },
+                applier: "(seq (cnot ?a ?b) (h ?c))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap();
+        rules.push(cnot_h_rev);
     }
+
+    // Note: R6 Form C (CX(a,c) CX(a,b) CX(b,c) → CX(b,c) CX(a,b)) and
+    // R8 distribution (CX(a,c) → CX(b,c) CX(a,b) CX(b,c) CX(a,b)) are omitted.
+    // Both are mathematically correct individually but create unsound equivalences
+    // when combined with other rules in egg's e-graph. R6 Form B + R9 commutation
+    // covers the needed reduction patterns without R8 or Form C.
 
     rules
 }
@@ -363,11 +338,12 @@ pub fn optimize_with_egg(circuit: &Circuit, iterations: usize) -> Circuit {
     let mut egraph = EGraph::<QuantumCircuit, ()>::default();
     let root = egraph.add_expr(&expr);
 
-    let rules = make_cnot_rules(circuit.num_qubits);
+    let rules = make_cnot_rules();
     let runner = Runner::default()
         .with_egraph(egraph)
         .with_iter_limit(iterations)
         .with_node_limit(1_000_000)
+        .with_time_limit(std::time::Duration::from_secs(30))
         .run(&rules);
 
     let extractor = Extractor::new(&runner.egraph, CnotCost);
@@ -375,11 +351,11 @@ pub fn optimize_with_egg(circuit: &Circuit, iterations: usize) -> Circuit {
 
     let mut optimized = expr_to_circuit(&best_expr, circuit.num_qubits);
 
-    // Note: no safety check here. All rewrite rules (R6/R7/R8/R9/R10, H-cancel,
-    // self-cancel, associativity, identity) are proven quantum circuit identities.
-    // A per-island GF(2) matrix comparison is incorrect for CNOT+H circuits because
-    // H gates change the computational basis between islands — the GF(2) model is
-    // only valid within a single CNOT-only island.
+    // Note: no safety check here. All rewrite rules (R6/R7/R9/R10, H-cancel,
+    // CNOT-H commute, self-cancel, associativity, identity) are proven quantum
+    // circuit identities. A per-island GF(2) matrix comparison is incorrect for
+    // CNOT+H circuits because H gates change the computational basis between
+    // islands — the GF(2) model is only valid within a single CNOT-only island.
 
     optimized.initial_states = circuit.initial_states.clone();
     
@@ -435,6 +411,65 @@ mod tests {
         
         let counts = optimized.count_gates();
         assert_eq!(counts.cnot, 2, "CNOT mirror should reduce 3→2");
+    }
+
+    #[test]
+    fn test_r6_form_b() {
+        // CX(0,1) CX(1,2) CX(0,2) → CX(1,2) CX(0,1) (3→2)
+        let mut circuit = Circuit::new(3);
+        circuit.add_gate(Gate::CNOT(0, 1));
+        circuit.add_gate(Gate::CNOT(1, 2));
+        circuit.add_gate(Gate::CNOT(0, 2));
+
+        let optimized = optimize_with_egg(&circuit, 10);
+        let counts = optimized.count_gates();
+        assert_eq!(counts.cnot, 2, "R6 Form B should reduce 3→2");
+    }
+
+    #[test]
+    fn test_r6_form_c_via_commutation() {
+        // CX(0,2) CX(0,1) CX(1,2): same-control gates CX(0,2) and CX(0,1)
+        // commute via R9, and deeper R9+assoc exploration finds the 3→2
+        // reduction.
+        let mut circuit = Circuit::new(3);
+        circuit.add_gate(Gate::CNOT(0, 2));
+        circuit.add_gate(Gate::CNOT(0, 1));
+        circuit.add_gate(Gate::CNOT(1, 2));
+
+        let optimized = optimize_with_egg(&circuit, 10);
+        let counts = optimized.count_gates();
+        assert!(counts.cnot <= 2, "Form C pattern should reduce 3→2 via R9+Form B");
+    }
+
+    #[test]
+    fn test_cnot_h_commute_enables_r6() {
+        // CX(0,1) H(2) CX(1,2) CX(0,2)
+        // H(2) is on a disjoint qubit from CX(0,1), so it can commute past.
+        // After commutation: H(2) CX(0,1) CX(1,2) CX(0,2) — R6 Form B applies.
+        let mut circuit = Circuit::new(3);
+        circuit.add_gate(Gate::CNOT(0, 1));
+        circuit.add_gate(Gate::H(2));
+        circuit.add_gate(Gate::CNOT(1, 2));
+        circuit.add_gate(Gate::CNOT(0, 2));
+
+        let optimized = optimize_with_egg(&circuit, 15);
+        let counts = optimized.count_gates();
+        assert_eq!(counts.cnot, 2, "CNOT-H commutation should expose R6 pattern");
+        assert_eq!(counts.h, 1, "H gate should be preserved");
+    }
+
+    #[test]
+    fn test_r6_first_island_pattern() {
+        // Exact pattern from the paper's first island: CX(5,4) CX(4,0) CX(5,0)
+        // R6 Form B with a=5, b=4, c=0 → CX(4,0) CX(5,4)
+        let mut circuit = Circuit::new(8);
+        circuit.add_gate(Gate::CNOT(5, 4));
+        circuit.add_gate(Gate::CNOT(4, 0));
+        circuit.add_gate(Gate::CNOT(5, 0));
+
+        let optimized = optimize_with_egg(&circuit, 10);
+        let counts = optimized.count_gates();
+        assert_eq!(counts.cnot, 2, "Paper's first-island R6 pattern should reduce 3→2");
     }
 
     #[test]

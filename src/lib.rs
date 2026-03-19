@@ -87,14 +87,18 @@ pub fn optimize_circuit(circuit: &Circuit, egg_iterations: usize) -> Circuit {
         
         let optimized_island = optimize_cnot_subcircuit(island_gates, circuit.num_qubits);
         let new_cnots = optimized_island.len();
-        
+
+        // Only use GF(2) result if it doesn't increase gate count
+        let use_optimized = new_cnots <= island_cnots;
+
         if island_cnots != new_cnots {
-            println!("  Island [{}, {}): {} → {} CNOTs", start, end, island_cnots, new_cnots);
+            println!("  Island [{}, {}): {} → {} CNOTs{}", start, end, island_cnots, new_cnots,
+                     if !use_optimized { " (keeping original)" } else { "" });
         }
-        
+
         // Verify equivalence: the GF(2) matrices must match
         #[cfg(debug_assertions)]
-        {
+        if use_optimized {
             let original_matrix = cnot_sequence_to_matrix(island_gates, circuit.num_qubits);
             let optimized_matrix = cnot_sequence_to_matrix(&optimized_island, circuit.num_qubits);
             debug_assert_eq!(
@@ -103,9 +107,10 @@ pub fn optimize_circuit(circuit: &Circuit, egg_iterations: usize) -> Circuit {
                 start, end
             );
         }
-        
-        for gate in optimized_island {
-            final_circuit.add_gate(gate);
+
+        let gates_to_add = if use_optimized { &optimized_island } else { island_gates };
+        for gate in gates_to_add {
+            final_circuit.add_gate(gate.clone());
         }
         gate_idx = *end;
     }
