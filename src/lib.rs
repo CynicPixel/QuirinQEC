@@ -22,7 +22,9 @@ pub mod rewrite;
 pub mod matrix;
 
 pub use circuit::{Circuit, Gate, Qubit, QubitState};
-pub use rewrite::{optimize_with_egg, apply_state_dependent_rules};
+pub use rewrite::optimize_with_egg;
+// Note: apply_state_dependent_rules is no longer needed as R4/R5 are now
+// handled during egg saturation via ZeroQubit/PlusQubit state markers.
 pub use matrix::{GF2Matrix, matrix_synthesis, optimize_cnot_subcircuit, cnot_sequence_to_matrix};
 
 /// Complete two-stage optimization pipeline for CNOT+H circuits.

@@ -131,7 +131,7 @@ fn main() {
     // ── Run the full two-stage Quirin pipeline ───────────────────────────────
     // Stage 1: equality saturation via egg (CNOT rewriting + H cancellation)
     // Stage 2: GF(2) matrix synthesis on each CNOT island
-    println!("\n── Running Quirin Optimizer (egg iterations = 1000) ───────");
+    println!("\n── Running Quirin Optimizer ───────");
     let optimized = optimize_circuit(&circuit, 1000);
     let opt_counts = optimized.count_gates();
     let opt_depth  = optimized.depth();
