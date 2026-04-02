@@ -22,9 +22,7 @@ pub mod rewrite;
 pub mod matrix;
 
 pub use circuit::{Circuit, Gate, Qubit, QubitState};
-pub use rewrite::optimize_with_egg;
-// Note: apply_state_dependent_rules is no longer needed as R4/R5 are now
-// handled during egg saturation via ZeroQubit/PlusQubit state markers.
+pub use rewrite::{optimize_with_egg, optimize_with_phased_saturation, apply_state_dependent_rules};
 pub use matrix::{GF2Matrix, matrix_synthesis, optimize_cnot_subcircuit, cnot_sequence_to_matrix};
 
 /// Complete two-stage optimization pipeline for CNOT+H circuits.
@@ -63,11 +61,25 @@ pub fn optimize_circuit(circuit: &Circuit, egg_iterations: usize) -> Circuit {
              original_counts.cnot, original_counts.h,
              original_counts.cnot + original_counts.h + original_counts.cz);
     
-    // --- Stage 1: Equality saturation ---
-    let after_egg = optimize_with_egg(circuit, egg_iterations);
+    // --- Stage 1: Equality saturation (phased) ---
+    // Split iterations: 70% commutation, 30% reduction (based on associativity dominance)
+    let comm_iters = (egg_iterations as f64 * 0.7) as usize;
+    let reduce_iters = egg_iterations - comm_iters;
+    let after_egg = optimize_with_phased_saturation(circuit, comm_iters, reduce_iters);
     let egg_counts = after_egg.count_gates();
-    println!("After egg: {} CNOTs, {} H gates", egg_counts.cnot, egg_counts.h);
-    
+    println!("After phased saturation: {} CNOTs, {} H gates", egg_counts.cnot, egg_counts.h);
+
+    // --- Stage 1b: State-dependent rules (R4/R5) ---
+    let mut after_r45 = after_egg.clone();
+    after_r45.initial_states = circuit.initial_states.clone();
+    apply_state_dependent_rules(&mut after_r45);
+    let r45_counts = after_r45.count_gates();
+    if r45_counts.cnot < egg_counts.cnot {
+        println!("After R4/R5: {} CNOTs ({} removed)",
+                 r45_counts.cnot, egg_counts.cnot - r45_counts.cnot);
+    }
+    let after_egg = after_r45;  // Use R4/R5-optimized version
+
     // --- Stage 2: GF(2) matrix synthesis per CNOT island ---
     let islands = after_egg.cnot_islands();
     println!("CNOT islands found: {}", islands.len());

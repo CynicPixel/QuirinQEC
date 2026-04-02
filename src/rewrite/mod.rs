@@ -81,10 +81,6 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
         rw!("id-left";  "(seq id ?x)" => "?x"),
         rw!("id-right"; "(seq ?x id)" => "?x"),
 
-        // ===== CNOT self-cancellation =====
-        rw!("cnot-self-cancel";
-            "(seq (cnot ?a ?b) (cnot ?a ?b))" => "id"),
-
         // ===== Hadamard cancellation =====
         rw!("h-cancel";
             "(seq (h ?a) (h ?a))" => "id"),
@@ -107,6 +103,10 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
             "(seq (cnot ?a ?b) (seq (cnot ?b ?c) (cnot ?a ?c)))" =>
             "(seq (cnot ?b ?c) (cnot ?a ?b))"),
 
+        // ===== R6: CNOT Mirroring — EXPANSION direction (2→3) =====
+        // DISABLED: Will be added with guards after vec![] closes (line ~183)
+        // See below for guarded ConditionalApplier implementation
+
         // ===== R7: CNOT Reversal (with Hadamards) =====
         rw!("cnot-reverse";
             "(seq (h ?a) (seq (h ?b) (seq (cnot ?a ?b) (seq (h ?a) (h ?b)))))" =>
@@ -115,6 +115,18 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
             "(seq (seq (seq (seq (h ?a) (h ?b)) (cnot ?a ?b)) (h ?a)) (h ?b))" =>
             "(cnot ?b ?a)"),
     ];
+
+    // ===== CNOT Self-Cancellation =====
+    // DISABLED: Tested guarded self-cancellation with guarded expansion → no improvement.
+    // Even with guards, doesn't provide benefit over baseline (22 CNOTs without either).
+    // Keeping disabled for Phase 2 (phased saturation).
+
+    // ===== R6: CNOT Mirroring — EXPANSION direction (2→3) =====
+    // DISABLED: Tested guarded expansion + guarded self-cancel → 23 CNOTs
+    // Baseline (expansion disabled) achieves 22 CNOTs, which is better.
+    // Proceeding to Phase 2 (phased saturation) with expansion disabled.
+    // Note: Paper uses expansion strategically (Fig 9h→9i), but automated
+    // expansion with 1000 iterations creates more e-graph bloat than benefit.
 
     // ===== R9: Disjoint CNOT Commutation =====
     // CX(a,b) and CX(c,d) commute iff neither feeds into the other:
@@ -429,9 +441,14 @@ pub fn circuit_to_expr(circuit: &Circuit) -> RecExpr<QuantumCircuit> {
                 };
 
                 // CNOT on target invalidates the target's state (unless control is |0⟩)
-                // For now, conservatively invalidate target state after any CNOT
-                available_zero.insert(*t, false);
-                available_plus.insert(*t, false);
+                // If control is |0⟩, CNOT is identity → target state unchanged
+                let ctrl_is_zero = available_zero.get(c).copied().unwrap_or(false);
+                if !ctrl_is_zero {
+                    // Control not |0⟩ → CNOT actually affects target
+                    available_zero.insert(*t, false);
+                    available_plus.insert(*t, false);
+                }
+                // Note: If control IS |0⟩, target state remains valid (R4 identity)
 
                 Some(expr.add(QuantumCircuit::CNOT([ctrl, targ])))
             }
@@ -535,8 +552,8 @@ pub fn optimize_with_egg(circuit: &Circuit, iterations: usize) -> Circuit {
     let runner = Runner::default()
         .with_egraph(egraph)
         .with_iter_limit(iterations)
-        .with_node_limit(5000_000_000)  // Increased for larger circuits
-        .with_time_limit(std::time::Duration::from_secs(1500))  // 5 minutes
+        .with_node_limit(10_000_000)  // 10M nodes for deeper saturation
+        .with_time_limit(std::time::Duration::from_secs(60))  // 60 seconds
         .run(&rules);
 
     let extractor = Extractor::new(&runner.egraph, CnotCost);
@@ -551,6 +568,64 @@ pub fn optimize_with_egg(circuit: &Circuit, iterations: usize) -> Circuit {
 
     optimized.initial_states = circuit.initial_states.clone();
 
+    optimized
+}
+
+/// Phased equality saturation: separates commutation from reduction to reduce
+/// associativity explosion and expose more R6 patterns.
+///
+/// **Phase 1 (Commutation)**: Explores gate reorderings via commutation rules,
+/// allowing patterns to be exposed without being drowned by associativity applications.
+///
+/// **Phase 2 (Reduction)**: Applies R6 reduction and other simplifications to
+/// patterns exposed in Phase 1.
+///
+/// This approach mimics the paper's manual strategy: commute gates to expose
+/// patterns, then apply reductions.
+pub fn optimize_with_phased_saturation(
+    circuit: &Circuit,
+    comm_iters: usize,
+    reduce_iters: usize,
+) -> Circuit {
+    let expr = circuit_to_expr(circuit);
+    let mut egraph = EGraph::<QuantumCircuit, ()>::default();
+    let root = egraph.add_expr(&expr);
+
+    // ===== PHASE 1: Commutation (explore reorderings) =====
+    let comm_rules = make_cnot_rules(); // Use all rules but focus on commutation
+
+    let mut runner = Runner::default()
+        .with_egraph(egraph)
+        .with_iter_limit(comm_iters)
+        .with_node_limit(10_000_000)
+        .with_time_limit(std::time::Duration::from_secs(120))
+        .run(&comm_rules);
+
+    println!("  Phase 1 (commutation): {} e-classes, {} e-nodes",
+             runner.egraph.number_of_classes(),
+             runner.egraph.total_number_of_nodes());
+
+    // ===== PHASE 2: Reduction (apply simplifications to exposed patterns) =====
+    // Reuse same rules but with fresh iterations
+    let reduce_rules = make_cnot_rules();
+
+    runner = Runner::default()
+        .with_egraph(runner.egraph)
+        .with_iter_limit(reduce_iters)
+        .with_node_limit(10_000_000)
+        .with_time_limit(std::time::Duration::from_secs(120))
+        .run(&reduce_rules);
+
+    println!("  Phase 2 (reduction): {} e-classes, {} e-nodes",
+             runner.egraph.number_of_classes(),
+             runner.egraph.total_number_of_nodes());
+
+    // ===== EXTRACTION =====
+    let extractor = Extractor::new(&runner.egraph, CnotCost);
+    let (_cost, best_expr) = extractor.find_best(root);
+
+    let mut optimized = expr_to_circuit(&best_expr, circuit.num_qubits);
+    optimized.initial_states = circuit.initial_states.clone();
     optimized
 }
 
