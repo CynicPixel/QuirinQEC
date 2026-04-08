@@ -5,12 +5,13 @@
 
 use std::fmt;
 use std::collections::HashMap;
+use serde::{Serialize, Deserialize};
 
 /// A qubit index (0-indexed)
 pub type Qubit = usize;
 
 /// Initial qubit state (for state-dependent optimizations)
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QubitState {
     /// Computational basis |0⟩
     Zero,
@@ -31,7 +32,7 @@ impl Default for QubitState {
 }
 
 /// Quantum gates supported in the circuit
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Gate {
     /// Controlled-NOT gate: CNOT(control, target)
     CNOT(Qubit, Qubit),
@@ -71,7 +72,7 @@ impl Gate {
 }
 
 /// A quantum circuit represented as a sequence of gates
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Circuit {
     /// Number of qubits in the circuit
     pub num_qubits: usize,

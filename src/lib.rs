@@ -20,10 +20,20 @@
 pub mod circuit;
 pub mod rewrite;
 pub mod matrix;
+pub mod quirk;
+pub mod instrumentation;
+pub mod export;
 
 pub use circuit::{Circuit, Gate, Qubit, QubitState};
-pub use rewrite::{optimize_with_egg, optimize_with_phased_saturation, apply_state_dependent_rules};
+pub use rewrite::{
+    optimize_with_egg, optimize_with_egg_instrumented,
+    optimize_with_phased_saturation, optimize_with_strategic_expansion,
+    apply_state_dependent_rules, preprocess_zero_control_chains,
+    Runner, QuantumCircuit
+};
+pub use egg::Id;
 pub use matrix::{GF2Matrix, matrix_synthesis, optimize_cnot_subcircuit, cnot_sequence_to_matrix};
+pub use quirk::{parse_quirk_url, parse_quirk_json, to_quirk_url, to_quirk_json, QuirkError};
 
 /// Complete two-stage optimization pipeline for CNOT+H circuits.
 ///
@@ -60,25 +70,23 @@ pub fn optimize_circuit(circuit: &Circuit, egg_iterations: usize) -> Circuit {
     println!("Input:  {} CNOTs, {} H gates ({} total)",
              original_counts.cnot, original_counts.h,
              original_counts.cnot + original_counts.h + original_counts.cz);
-    
-    // --- Stage 1: Equality saturation (phased) ---
-    // Split iterations: 70% commutation, 30% reduction (based on associativity dominance)
-    let comm_iters = (egg_iterations as f64 * 0.7) as usize;
-    let reduce_iters = egg_iterations - comm_iters;
-    let after_egg = optimize_with_phased_saturation(circuit, comm_iters, reduce_iters);
-    let egg_counts = after_egg.count_gates();
-    println!("After phased saturation: {} CNOTs, {} H gates", egg_counts.cnot, egg_counts.h);
 
-    // --- Stage 1b: State-dependent rules (R4/R5) ---
-    let mut after_r45 = after_egg.clone();
-    after_r45.initial_states = circuit.initial_states.clone();
-    apply_state_dependent_rules(&mut after_r45);
-    let r45_counts = after_r45.count_gates();
-    if r45_counts.cnot < egg_counts.cnot {
-        println!("After R4/R5: {} CNOTs ({} removed)",
-                 r45_counts.cnot, egg_counts.cnot - r45_counts.cnot);
+    // --- Stage 0: Preprocessing (R6 Form B + R4 for control-|0⟩ patterns) ---
+    let preprocessed = preprocess_zero_control_chains(circuit);
+    let prep_counts = preprocessed.count_gates();
+    if prep_counts.cnot < original_counts.cnot {
+        println!("After R6+R4 preprocessing: {} CNOTs ({} saved)",
+                 prep_counts.cnot, original_counts.cnot - prep_counts.cnot);
     }
-    let after_egg = after_r45;  // Use R4/R5-optimized version
+
+    // --- Stage 1: Equality saturation (strategic expansion) ---
+    // Mimics paper's Fig 9(h)→9(i)→9(j): expand → reorder → R4 eliminate
+    // This allows temporary +1 CNOT to enable larger -N CNOT reductions
+    let base_iters = (egg_iterations as f64 * 0.4) as usize;
+    let expansion_iters = egg_iterations - base_iters;
+    let after_egg = optimize_with_strategic_expansion(&preprocessed, base_iters, expansion_iters);
+    let egg_counts = after_egg.count_gates();
+    println!("After strategic expansion: {} CNOTs, {} H gates", egg_counts.cnot, egg_counts.h);
 
     // --- Stage 2: GF(2) matrix synthesis per CNOT island ---
     let islands = after_egg.cnot_islands();
