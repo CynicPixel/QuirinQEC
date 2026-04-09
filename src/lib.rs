@@ -27,8 +27,6 @@ pub mod export;
 pub use circuit::{Circuit, Gate, Qubit, QubitState};
 pub use rewrite::{
     optimize_with_egg, optimize_with_egg_instrumented,
-    optimize_with_phased_saturation, optimize_with_strategic_expansion,
-    apply_state_dependent_rules, preprocess_zero_control_chains,
     Runner, QuantumCircuit
 };
 pub use egg::Id;
@@ -71,22 +69,13 @@ pub fn optimize_circuit(circuit: &Circuit, egg_iterations: usize) -> Circuit {
              original_counts.cnot, original_counts.h,
              original_counts.cnot + original_counts.h + original_counts.cz);
 
-    // --- Stage 0: Preprocessing (R6 Form B + R4 for control-|0⟩ patterns) ---
-    let preprocessed = preprocess_zero_control_chains(circuit);
-    let prep_counts = preprocessed.count_gates();
-    if prep_counts.cnot < original_counts.cnot {
-        println!("After R6+R4 preprocessing: {} CNOTs ({} saved)",
-                 prep_counts.cnot, original_counts.cnot - prep_counts.cnot);
-    }
-
-    // --- Stage 1: Equality saturation (strategic expansion) ---
-    // Mimics paper's Fig 9(h)→9(i)→9(j): expand → reorder → R4 eliminate
-    // This allows temporary +1 CNOT to enable larger -N CNOT reductions
-    let base_iters = (egg_iterations as f64 * 0.4) as usize;
-    let expansion_iters = egg_iterations - base_iters;
-    let after_egg = optimize_with_strategic_expansion(&preprocessed, base_iters, expansion_iters);
+    // --- Stage 1: Equality saturation ---
+    // R4/R5 fire as egg rules via ZeroQubit/PlusQubit state markers.
+    // Propagation rules commute marked CNOTs leftward so R4/R5 can trigger
+    // across multiple saturation iterations.
+    let after_egg = optimize_with_egg(circuit, egg_iterations);
     let egg_counts = after_egg.count_gates();
-    println!("After strategic expansion: {} CNOTs, {} H gates", egg_counts.cnot, egg_counts.h);
+    println!("After egg saturation: {} CNOTs, {} H gates", egg_counts.cnot, egg_counts.h);
 
     // --- Stage 2: GF(2) matrix synthesis per CNOT island ---
     let islands = after_egg.cnot_islands();

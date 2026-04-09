@@ -1,16 +1,19 @@
-//! CNOT-Focused Equality Saturation for H-Separated Circuits
+//! Equality saturation for CNOT+H quantum circuits.
 //!
-//! This module implements equality saturation specifically for circuits that are
-//! already in H-separated form (CNOT islands separated by Hadamard gates).
-//! It focuses on CNOT-specific rewrite rules (R4-R10) to reduce gate count before
-//! GF(2) matrix synthesis is applied to each island.
+//! Applies rewrite rules (R4/R5 state-dependent, R6/R10 mirror, R9 commutation,
+//! CNOT-H commutation, H cancellation) via egg's e-graph to minimize gate count.
+//! R4/R5 fire during saturation through `ZeroQubit`/`PlusQubit` state markers
+//! encoded in the expression, with propagation rules that commute marked CNOTs
+//! leftward so elimination triggers across multiple iterations.
 //!
-//! The e-graph uses binary sequential composition (`seq`) so that associativity
-//! rules allow egg to explore all possible sub-sequence groupings, enabling
-//! pattern matching on any consecutive gate subsequence.
+//! The e-graph uses binary `seq(left, right)` so associativity rewrites expose
+//! any sub-sequence to pattern matching.
 
 use egg::{*, rewrite as rw};
-use crate::circuit::{Circuit, Gate, Qubit, QubitState};
+use crate::circuit::{Circuit, Gate, QubitState};
+
+// Re-export egg types for instrumentation
+pub use egg::Runner;
 
 // Define the language for CNOT+H quantum circuits.
 // Uses binary `Seq([Id; 2])` instead of variadic so pattern matching works
@@ -85,6 +88,14 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
         rw!("h-cancel";
             "(seq (h ?a) (h ?a))" => "id"),
 
+        // ===== R4/R5: State-dependent CNOT elimination =====
+        // R4: CNOT with control |0⟩ is identity
+        rw!("r4-eliminate-control-zero";
+            "(cnot (zero ?c) ?t)" => "id"),
+        // R5: CNOT with target |+⟩ is identity
+        rw!("r5-eliminate-target-plus";
+            "(cnot ?c (plus ?t))" => "id"),
+
         // ===== R6/R10: CNOT Mirroring (3→2) =====
         // CX(a,b) CX(b,c) CX(a,b) → CX(b,c) CX(a,c)
         rw!("cnot-mirror-reduce-l";
@@ -103,10 +114,6 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
             "(seq (cnot ?a ?b) (seq (cnot ?b ?c) (cnot ?a ?c)))" =>
             "(seq (cnot ?b ?c) (cnot ?a ?b))"),
 
-        // ===== R6: CNOT Mirroring — EXPANSION direction (2→3) =====
-        // DISABLED: Will be added with guards after vec![] closes (line ~183)
-        // See below for guarded ConditionalApplier implementation
-
         // ===== R7: CNOT Reversal (with Hadamards) =====
         rw!("cnot-reverse";
             "(seq (h ?a) (seq (h ?b) (seq (cnot ?a ?b) (seq (h ?a) (h ?b)))))" =>
@@ -115,18 +122,6 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
             "(seq (seq (seq (seq (h ?a) (h ?b)) (cnot ?a ?b)) (h ?a)) (h ?b))" =>
             "(cnot ?b ?a)"),
     ];
-
-    // ===== CNOT Self-Cancellation =====
-    // DISABLED: Tested guarded self-cancellation with guarded expansion → no improvement.
-    // Even with guards, doesn't provide benefit over baseline (22 CNOTs without either).
-    // Keeping disabled for Phase 2 (phased saturation).
-
-    // ===== R6: CNOT Mirroring — EXPANSION direction (2→3) =====
-    // DISABLED: Tested guarded expansion + guarded self-cancel → 23 CNOTs
-    // Baseline (expansion disabled) achieves 22 CNOTs, which is better.
-    // Proceeding to Phase 2 (phased saturation) with expansion disabled.
-    // Note: Paper uses expansion strategically (Fig 9h→9i), but automated
-    // expansion with 1000 iterations creates more e-graph bloat than benefit.
 
     // ===== R9: Disjoint CNOT Commutation =====
     // CX(a,b) and CX(c,d) commute iff neither feeds into the other:
@@ -189,19 +184,8 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
 
     // Note: R6 Form C (CX(a,c) CX(a,b) CX(b,c) → CX(b,c) CX(a,b)) and
     // R8 distribution (CX(a,c) → CX(b,c) CX(a,b) CX(b,c) CX(a,b)) are omitted.
-    // Both are mathematically correct individually but create unsound equivalences
-    // when combined with other rules in egg's e-graph. R6 Form B + R9 commutation
-    // covers the needed reduction patterns without R8 or Form C.
-
-    // ===== R4: CNOT with control |0⟩ is identity =====
-    // When the control qubit is marked as |0⟩, the CNOT has no effect
-    rules.push(rw!("r4-zero-control";
-        "(cnot (zero ?q) ?t)" => "id"));
-
-    // ===== R5: CNOT with target |+⟩ is identity =====
-    // When the target qubit is marked as |+⟩, the CNOT has no effect
-    rules.push(rw!("r5-plus-target";
-        "(cnot ?c (plus ?q))" => "id"));
+    // Both create unsound equivalences when combined with other rules in egg's
+    // e-graph. R6 Form B + R9 commutation covers the needed reduction patterns.
 
     // ===== Same-control CNOT commutation (always safe) =====
     // CX(a,b) CX(a,c) ↔ CX(a,c) CX(a,b) when b ≠ c
@@ -325,71 +309,6 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
     rules
 }
 
-/// Rules R4 and R5 require knowledge of initial qubit states.
-/// These are applied as a post-processing step with proper state tracking:
-/// we propagate known qubit states through the circuit and only remove gates
-/// where we can statically prove the control is |0⟩ (R4) or target is |+⟩ (R5).
-pub fn apply_state_dependent_rules(circuit: &mut Circuit) {
-    use std::collections::HashMap;
-    
-    // Track current known state for each qubit
-    let mut current_state: HashMap<Qubit, QubitState> = circuit.initial_states.clone();
-    let mut gates_to_remove = Vec::new();
-    
-    for (idx, gate) in circuit.gates.iter().enumerate() {
-        match gate {
-            Gate::CNOT(c, t) => {
-                let ctrl_state = current_state.get(c).cloned().unwrap_or(QubitState::Unknown);
-                let targ_state = current_state.get(t).cloned().unwrap_or(QubitState::Unknown);
-                
-                // R4: CNOT with control |0⟩ is identity (no effect)
-                if ctrl_state == QubitState::Zero {
-                    gates_to_remove.push(idx);
-                    continue;
-                }
-                
-                // R5: CNOT with target |+⟩ is identity (no effect)
-                if targ_state == QubitState::Plus {
-                    gates_to_remove.push(idx);
-                    continue;
-                }
-                
-                // CNOT(c,t) with control |1⟩ flips target: |0⟩↔|1⟩
-                if ctrl_state == QubitState::One {
-                    let new_targ = match targ_state {
-                        QubitState::Zero => QubitState::One,
-                        QubitState::One => QubitState::Zero,
-                        _ => QubitState::Unknown,
-                    };
-                    current_state.insert(*t, new_targ);
-                } else {
-                    current_state.insert(*t, QubitState::Unknown);
-                }
-            }
-            Gate::H(q) => {
-                // H: |0⟩→|+⟩, |1⟩→|-⟩, |+⟩→|0⟩, |-⟩→|1⟩
-                let new_state = match current_state.get(q).cloned().unwrap_or(QubitState::Unknown) {
-                    QubitState::Zero => QubitState::Plus,
-                    QubitState::One => QubitState::Minus,
-                    QubitState::Plus => QubitState::Zero,
-                    QubitState::Minus => QubitState::One,
-                    QubitState::Unknown => QubitState::Unknown,
-                };
-                current_state.insert(*q, new_state);
-            }
-            Gate::CZ(a, b) => {
-                current_state.insert(*a, QubitState::Unknown);
-                current_state.insert(*b, QubitState::Unknown);
-            }
-        }
-    }
-    
-    // Remove gates in reverse order to maintain indices
-    for &idx in gates_to_remove.iter().rev() {
-        circuit.gates.remove(idx);
-    }
-}
-
 /// Convert a Circuit to an egg RecExpr using right-associated binary `seq`.
 ///
 /// Gates [g1, g2, g3, g4] become: `seq(g1, seq(g2, seq(g3, g4)))`
@@ -397,6 +316,9 @@ pub fn apply_state_dependent_rules(circuit: &mut Circuit) {
 /// State encoding: When a qubit has a known initial state, the FIRST occurrence
 /// of that qubit in its relevant position (control for |0⟩, target for |+⟩) is
 /// wrapped with a state marker. This enables R4/R5 rules during egg saturation.
+///
+/// NOTE: This function is public to allow instrumentation modules to convert
+/// circuits for analysis purposes.
 pub fn circuit_to_expr(circuit: &Circuit) -> RecExpr<QuantumCircuit> {
     use std::collections::HashMap;
 
@@ -540,9 +462,21 @@ pub fn expr_to_circuit(expr: &RecExpr<QuantumCircuit>, num_qubits: usize) -> Cir
 /// Optimize a CNOT+H circuit using equality saturation.
 /// This is the main entry point for Stage 1 optimization.
 ///
-/// R4 (control |0⟩) and R5 (target |+⟩) are now handled as proper egg rules
-/// via state markers (ZeroQubit/PlusQubit) encoded in the expression.
+/// R4 (control |0⟩) and R5 (target |+⟩) are handled as proper egg rules via
+/// ZeroQubit/PlusQubit state markers encoded in the expression. Propagation
+/// rules commute marked CNOTs leftward, letting R4/R5 fire across multiple
+/// saturation iterations as associativity + commutation exposes new patterns.
 pub fn optimize_with_egg(circuit: &Circuit, iterations: usize) -> Circuit {
+    let (optimized, _, _) = optimize_with_egg_instrumented(circuit, iterations);
+    optimized
+}
+
+/// Instrumented version of optimize_with_egg that also returns the Runner and
+/// root Id for telemetry and e-graph analysis.
+pub fn optimize_with_egg_instrumented(
+    circuit: &Circuit,
+    iterations: usize
+) -> (Circuit, Runner<QuantumCircuit, ()>, Id) {
     let expr = circuit_to_expr(circuit);
 
     let mut egraph = EGraph::<QuantumCircuit, ()>::default();
@@ -552,82 +486,19 @@ pub fn optimize_with_egg(circuit: &Circuit, iterations: usize) -> Circuit {
     let runner = Runner::default()
         .with_egraph(egraph)
         .with_iter_limit(iterations)
-        .with_node_limit(10_000_000)  // 10M nodes for deeper saturation
-        .with_time_limit(std::time::Duration::from_secs(60))  // 60 seconds
+        .with_node_limit(10_000_000)
+        .with_time_limit(std::time::Duration::from_secs(60))
         .run(&rules);
 
     let extractor = Extractor::new(&runner.egraph, CnotCost);
     let (_best_cost, best_expr) = extractor.find_best(root);
 
     let mut optimized = expr_to_circuit(&best_expr, circuit.num_qubits);
-
-    // Note: no safety check here. All rewrite rules (R4/R5/R6/R7/R9/R10, H-cancel,
-    // CNOT-H commute, self-cancel, associativity, identity) are proven quantum
-    // circuit identities. R4/R5 are now handled via ZeroQubit/PlusQubit markers
-    // in the expression, enabling state-dependent removal during saturation.
-
     optimized.initial_states = circuit.initial_states.clone();
 
-    optimized
+    (optimized, runner, root)
 }
 
-/// Phased equality saturation: separates commutation from reduction to reduce
-/// associativity explosion and expose more R6 patterns.
-///
-/// **Phase 1 (Commutation)**: Explores gate reorderings via commutation rules,
-/// allowing patterns to be exposed without being drowned by associativity applications.
-///
-/// **Phase 2 (Reduction)**: Applies R6 reduction and other simplifications to
-/// patterns exposed in Phase 1.
-///
-/// This approach mimics the paper's manual strategy: commute gates to expose
-/// patterns, then apply reductions.
-pub fn optimize_with_phased_saturation(
-    circuit: &Circuit,
-    comm_iters: usize,
-    reduce_iters: usize,
-) -> Circuit {
-    let expr = circuit_to_expr(circuit);
-    let mut egraph = EGraph::<QuantumCircuit, ()>::default();
-    let root = egraph.add_expr(&expr);
-
-    // ===== PHASE 1: Commutation (explore reorderings) =====
-    let comm_rules = make_cnot_rules(); // Use all rules but focus on commutation
-
-    let mut runner = Runner::default()
-        .with_egraph(egraph)
-        .with_iter_limit(comm_iters)
-        .with_node_limit(10_000_000)
-        .with_time_limit(std::time::Duration::from_secs(120))
-        .run(&comm_rules);
-
-    println!("  Phase 1 (commutation): {} e-classes, {} e-nodes",
-             runner.egraph.number_of_classes(),
-             runner.egraph.total_number_of_nodes());
-
-    // ===== PHASE 2: Reduction (apply simplifications to exposed patterns) =====
-    // Reuse same rules but with fresh iterations
-    let reduce_rules = make_cnot_rules();
-
-    runner = Runner::default()
-        .with_egraph(runner.egraph)
-        .with_iter_limit(reduce_iters)
-        .with_node_limit(10_000_000)
-        .with_time_limit(std::time::Duration::from_secs(120))
-        .run(&reduce_rules);
-
-    println!("  Phase 2 (reduction): {} e-classes, {} e-nodes",
-             runner.egraph.number_of_classes(),
-             runner.egraph.total_number_of_nodes());
-
-    // ===== EXTRACTION =====
-    let extractor = Extractor::new(&runner.egraph, CnotCost);
-    let (_cost, best_expr) = extractor.find_best(root);
-
-    let mut optimized = expr_to_circuit(&best_expr, circuit.num_qubits);
-    optimized.initial_states = circuit.initial_states.clone();
-    optimized
-}
 
 
 #[cfg(test)]
