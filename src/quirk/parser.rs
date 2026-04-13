@@ -22,12 +22,30 @@ impl QuirkGate {
     }
 }
 
+/// Per-qubit entry in Quirk's `init` array. The array is polymorphic:
+/// legacy numeric codes `0`/`1` coexist with modern string literals
+/// `"0"`, `"1"`, `"+"`, `"-"`, `"i"`, `"-i"` in the same array.
+///
+/// Canonical alphabet (see `Quirk/src/gates/AllGates.js:358-365`):
+///   0 / "0"  → |0⟩
+///   1 / "1"  → |1⟩
+///   "+"      → |+⟩
+///   "-"      → |-⟩
+///   "i"      → |i⟩   (Y-eigenstate; parsed as Unknown for now)
+///   "-i"     → |-i⟩  (Y-eigenstate; parsed as Unknown for now)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QuirkInit {
+    Index(i32),
+    Named(String),
+}
+
 /// Quirk circuit JSON structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuirkCircuit {
     pub cols: Vec<Vec<QuirkGate>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub init: Option<Vec<i32>>,
+    pub init: Option<Vec<QuirkInit>>,
 }
 
 /// Errors that can occur during Quirk parsing
@@ -118,18 +136,35 @@ pub fn parse_quirk_json(json: &str) -> Result<Circuit, QuirkError> {
 
     let mut circuit = Circuit::new(num_qubits);
 
-    // Parse initial states if provided
+    // Parse initial states if provided. Positions explicitly present in the
+    // `init` array get the declared basis state; positions absent (trailing
+    // or truncated) stay `Unknown`. Quirk's own simulator treats absent
+    // positions as |0⟩ — Quirin deliberately diverges so that symbolic
+    // circuits (data qubits with arbitrary input) can be represented
+    // faithfully. Users who want an explicit |0⟩ must write it into the
+    // array.
     if let Some(init) = &quirk_circuit.init {
-        for (qubit, &value) in init.iter().enumerate() {
+        for (qubit, v) in init.iter().enumerate() {
             if qubit >= num_qubits {
-                continue; // Skip if init array is longer than circuit
+                break;
             }
-            let state = match value {
-                0 => QubitState::Zero,
-                1 => QubitState::One,
-                // Quirk also supports 2 for |+⟩ and 3 for |-⟩ in some versions
-                2 => QubitState::Plus,
-                3 => QubitState::Minus,
+            let state = match v {
+                QuirkInit::Index(0) => QubitState::Zero,
+                QuirkInit::Index(1) => QubitState::One,
+                // Legacy numeric encoding for |+⟩ and |-⟩ (older Quirk versions).
+                QuirkInit::Index(2) => QubitState::Plus,
+                QuirkInit::Index(3) => QubitState::Minus,
+                QuirkInit::Named(s) => match s.as_str() {
+                    "0" => QubitState::Zero,
+                    "1" => QubitState::One,
+                    "+" => QubitState::Plus,
+                    "-" => QubitState::Minus,
+                    // |i⟩ and |-i⟩ are Y-eigenstates. We don't model Y-basis
+                    // state tracking yet, so no R4/R5 analogue can fire on
+                    // them. Treating as Unknown is the sound choice.
+                    "i" | "-i" => QubitState::Unknown,
+                    _ => QubitState::Unknown,
+                },
                 _ => QubitState::Unknown,
             };
             circuit.set_initial_state(qubit, state);
@@ -288,5 +323,51 @@ mod tests {
         let json = r#"{"cols":[]}"#;
         let result = parse_quirk_json(json);
         assert!(matches!(result, Err(QuirkError::EmptyCircuit)));
+    }
+
+    #[test]
+    fn init_absent_trailing_is_unknown() {
+        // `[1,1,1,1]` on an 8-qubit circuit: q0-3 are |1⟩, q4-7 stay Unknown.
+        let json = r#"{"cols":[[1,1,1,1,1,1,1,"H"]],"init":[1,1,1,1]}"#;
+        let circuit = parse_quirk_json(json).unwrap();
+        assert_eq!(circuit.num_qubits, 8);
+        assert_eq!(circuit.get_initial_state(0), &QubitState::One);
+        assert_eq!(circuit.get_initial_state(3), &QubitState::One);
+        assert_eq!(circuit.get_initial_state(4), &QubitState::Unknown);
+        assert_eq!(circuit.get_initial_state(7), &QubitState::Unknown);
+    }
+
+    #[test]
+    fn init_explicit_zero_distinct_from_absent() {
+        // `[1,1,1,1,0]`: q4 is explicitly |0⟩; q5-7 stay Unknown.
+        let json = r#"{"cols":[[1,1,1,1,1,1,1,"H"]],"init":[1,1,1,1,0]}"#;
+        let circuit = parse_quirk_json(json).unwrap();
+        assert_eq!(circuit.get_initial_state(4), &QubitState::Zero);
+        assert_eq!(circuit.get_initial_state(5), &QubitState::Unknown);
+    }
+
+    #[test]
+    fn init_string_alphabet() {
+        // Mixed numeric and string entries in one array.
+        let json = r#"{"cols":[[1,1,1,1,1,"H"]],"init":[0,1,"+","-","i"]}"#;
+        let circuit = parse_quirk_json(json).unwrap();
+        assert_eq!(circuit.get_initial_state(0), &QubitState::Zero);
+        assert_eq!(circuit.get_initial_state(1), &QubitState::One);
+        assert_eq!(circuit.get_initial_state(2), &QubitState::Plus);
+        assert_eq!(circuit.get_initial_state(3), &QubitState::Minus);
+        // |i⟩ is a Y-eigenstate we don't model; parsed as Unknown.
+        assert_eq!(circuit.get_initial_state(4), &QubitState::Unknown);
+    }
+
+    #[test]
+    fn anti_control_rejected_with_specific_error() {
+        // `"◦"` is Quirk's negative control; we don't support it yet and
+        // require a clear error rather than silent mis-parsing.
+        let json = r#"{"cols":[["◦","X"]]}"#;
+        let result = parse_quirk_json(json);
+        match result {
+            Err(QuirkError::UnsupportedGate(s)) => assert_eq!(s, "◦"),
+            other => panic!("expected UnsupportedGate(\"◦\"), got {:?}", other),
+        }
     }
 }

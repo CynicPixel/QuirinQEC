@@ -57,6 +57,162 @@ impl CostFunction<QuantumCircuit> for CnotCost {
     }
 }
 
+// ── Budget-Based Adaptive Scheduler ──────────────────────────────────
+
+/// Classifies rewrite rules into tiers for budget control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleTier {
+    /// R4/R5, R6/R10 mirror, H-cancel, id-elim, CNOT-reverse: never throttled.
+    Reduction,
+    /// R9 disjoint, same-ctrl/tgt, CNOT-H, zero/plus propagation: capped per iteration.
+    Commutation,
+    /// seq-assoc-lr, seq-assoc-rl: adaptive budget.
+    Associativity,
+}
+
+fn classify_rule(name: &str) -> RuleTier {
+    if name.starts_with("seq-assoc") {
+        RuleTier::Associativity
+    } else if name.starts_with("r4-")
+        || name.starts_with("r5-")
+        || name.starts_with("r6-")
+        || name.starts_with("cnot-mirror")
+        || name.starts_with("cnot-reverse")
+        || name.starts_with("h-cancel")
+        || name.starts_with("id-")
+    {
+        RuleTier::Reduction
+    } else {
+        RuleTier::Commutation
+    }
+}
+
+/// Budget-based adaptive scheduler for quantum circuit rewriting.
+///
+/// Controls associativity explosion by classifying rules into three tiers
+/// (Reduction / Commutation / Associativity) and enforcing per-iteration
+/// budgets. Reduction rules are never throttled. The associativity budget
+/// adapts: it doubles when reductions fire (the associativity is productive)
+/// and halves after 3 idle iterations (it's just churning).
+pub struct QuantumScheduler {
+    assoc_budget: usize,
+    commute_cap: usize,
+    assoc_applied: usize,
+    commute_applied: usize,
+    reduction_fired: bool,
+    last_iteration: usize,
+    idle_iters: usize,
+    was_throttled: bool,
+}
+
+impl Default for QuantumScheduler {
+    fn default() -> Self {
+        Self {
+            assoc_budget: 200,
+            commute_cap: 500,
+            assoc_applied: 0,
+            commute_applied: 0,
+            reduction_fired: false,
+            last_iteration: usize::MAX,
+            idle_iters: 0,
+            was_throttled: false,
+        }
+    }
+}
+
+impl QuantumScheduler {
+    /// Detect a new iteration and adjust budgets / reset counters.
+    fn maybe_advance(&mut self, iteration: usize) {
+        if iteration == self.last_iteration {
+            return;
+        }
+        // Adjust budgets based on the previous iteration
+        if self.last_iteration != usize::MAX {
+            if self.reduction_fired {
+                self.assoc_budget = (self.assoc_budget * 2).min(2000);
+                self.idle_iters = 0;
+            } else {
+                self.idle_iters += 1;
+                if self.idle_iters >= 3 {
+                    self.assoc_budget = (self.assoc_budget / 2).max(50);
+                }
+            }
+        }
+        self.last_iteration = iteration;
+        self.assoc_applied = 0;
+        self.commute_applied = 0;
+        self.reduction_fired = false;
+        self.was_throttled = false;
+    }
+}
+
+impl RewriteScheduler<QuantumCircuit, ()> for QuantumScheduler {
+    fn can_stop(&mut self, _iteration: usize) -> bool {
+        // Don't declare saturation if we throttled rules that had matches,
+        // unless we've been idle long enough that more associativity won't help.
+        if self.was_throttled && self.idle_iters < 10 {
+            false
+        } else {
+            true
+        }
+    }
+
+    fn search_rewrite<'a>(
+        &mut self,
+        iteration: usize,
+        egraph: &EGraph<QuantumCircuit, ()>,
+        rewrite: &'a Rewrite<QuantumCircuit, ()>,
+    ) -> Vec<SearchMatches<'a, QuantumCircuit>> {
+        self.maybe_advance(iteration);
+        rewrite.search(egraph)
+    }
+
+    fn apply_rewrite(
+        &mut self,
+        iteration: usize,
+        egraph: &mut EGraph<QuantumCircuit, ()>,
+        rewrite: &Rewrite<QuantumCircuit, ()>,
+        matches: Vec<SearchMatches<QuantumCircuit>>,
+    ) -> usize {
+        self.maybe_advance(iteration);
+
+        let has_matches = matches.iter().any(|m| !m.substs.is_empty());
+        if !has_matches {
+            return 0;
+        }
+
+        match classify_rule(rewrite.name.as_str()) {
+            RuleTier::Reduction => {
+                let applied = rewrite.apply(egraph, &matches).len();
+                if applied > 0 {
+                    self.reduction_fired = true;
+                }
+                applied
+            }
+            RuleTier::Commutation => {
+                if self.commute_applied >= self.commute_cap {
+                    self.was_throttled = true;
+                    0
+                } else {
+                    let applied = rewrite.apply(egraph, &matches).len();
+                    self.commute_applied += applied;
+                    applied
+                }
+            }
+            RuleTier::Associativity => {
+                if self.assoc_applied >= self.assoc_budget {
+                    self.was_throttled = true;
+                    0
+                } else {
+                    let applied = rewrite.apply(egraph, &matches).len();
+                    self.assoc_applied += applied;
+                    applied
+                }
+            }
+        }
+    }
+}
+
 /// Generate CNOT-specific rewrite rules.
 ///
 /// Rule set includes:
@@ -484,10 +640,11 @@ pub fn optimize_with_egg_instrumented(
 
     let rules = make_cnot_rules();
     let runner = Runner::default()
+        .with_scheduler(QuantumScheduler::default())
         .with_egraph(egraph)
-        .with_iter_limit(iterations)
-        .with_node_limit(10_000_000)
-        .with_time_limit(std::time::Duration::from_secs(60))
+        .with_iter_limit(iterations.max(80))
+        .with_node_limit(200_000)
+        .with_time_limit(std::time::Duration::from_secs(30))
         .run(&rules);
 
     let extractor = Extractor::new(&runner.egraph, CnotCost);

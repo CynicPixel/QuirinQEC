@@ -30,12 +30,8 @@ fn test_cnot_mirror_pattern() {
     let counts = optimized.count_gates();
     assert_eq!(counts.cnot, 2, "CNOT mirror should reduce 3→2");
 
-    // GF(2) equivalence
-    assert!(verify_cnot_equivalence(
-        circuit.gates(),
-        optimized.gates(),
-        circuit.num_qubits
-    ));
+    // Unitary equivalence across any rewrite egg might have done.
+    assert!(verify_circuit_equivalence(&circuit, &optimized));
 }
 
 #[test]
@@ -89,7 +85,11 @@ fn test_cnot_islands_extraction() {
     for (start, end) in islands {
         let island_gates = &circuit.gates()[start..end];
         let optimized = optimize_cnot_subcircuit(island_gates, circuit.num_qubits);
-        assert!(verify_cnot_equivalence(island_gates, &optimized, circuit.num_qubits));
+        // Per-island GF(2) check is exact and far cheaper than the
+        // O(8ⁿ) unitary oracle; islands are CNOT-only by construction.
+        let orig_mat = cnot_sequence_to_matrix(island_gates, circuit.num_qubits);
+        let opt_mat = cnot_sequence_to_matrix(&optimized, circuit.num_qubits);
+        assert_eq!(orig_mat, opt_mat);
     }
 }
 
@@ -235,7 +235,7 @@ fn test_commutation_enables_mirror() {
         optimized.count_gates().cnot
     );
     assert!(
-        verify_cnot_equivalence(circuit.gates(), optimized.gates(), 3),
+        verify_circuit_equivalence(&circuit, &optimized),
         "Semantics preserved"
     );
     assert!(optimized.count_gates().cnot <= 4);

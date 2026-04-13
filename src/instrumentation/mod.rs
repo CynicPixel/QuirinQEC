@@ -8,7 +8,10 @@ mod egg_stats;
 mod multi_extraction;
 mod egraph_analysis;
 
-pub use telemetry::{OptimizationTelemetry, capture_telemetry};
+pub use telemetry::{
+    OptimizationTelemetry, Stage2Telemetry,
+    capture_telemetry, capture_stage1, capture_stage2,
+};
 pub use egg_stats::{
     EggSaturationStats, IterationStats, RuleSummary, EGraphSize,
     extract_egg_stats

@@ -7,6 +7,11 @@ pub const HADAMARD: &str = "H";
 pub const PAULI_X: &str = "X";
 pub const PAULI_Z: &str = "Z";
 pub const CONTROL: &str = "•";
+/// Quirk anti-control (negative control, fires when the controlling qubit is |0⟩).
+/// See `Quirk/src/gates/Controls.js:45-62`. We reject columns containing this
+/// marker with `QuirkError::UnsupportedGate("◦")`; full decomposition
+/// (`H(c); CNOT(c,t); H(c)`) is future work.
+pub const ANTI_CONTROL: &str = "◦";
 pub const IDENTITY: &str = "1";
 pub const SWAP: &str = "Swap";
 

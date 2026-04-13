@@ -6,7 +6,9 @@
 
 mod greedy;
 mod gaussian;
+mod pmh;
 pub mod benchmark;
+pub mod unitary;
 
 use crate::circuit::{Gate};
 use std::fmt;
@@ -14,6 +16,7 @@ use std::fmt;
 // Re-export reduction algorithms for pluggable API
 pub use greedy::greedy_reduction;
 pub use gaussian::gaussian_elimination;
+pub use pmh::pmh_reduction;
 pub use benchmark::{benchmark_reduction, compare_strategies, ReductionStats};
 
 /// A binary matrix over GF(2)
@@ -195,9 +198,15 @@ where
     operations
 }
 
-/// Default reduction strategy: greedy with Gaussian elimination fallback
+/// Default reduction strategy: PMH (asymptotically optimal) with greedy fallback.
+///
+/// PMH achieves O(n^2 / log n) row operations, matching the theoretical lower
+/// bound for linear reversible circuit synthesis. Falls back to the greedy
+/// heuristic (which prefers row ops that reduce two or more ones at once) in
+/// the rare event PMH doesn't fully reduce the matrix — greedy tends to emit
+/// fewer CNOTs than naive Gaussian on small matrices that PMH leaves behind.
 pub fn reduce_to_identity(matrix: GF2Matrix) -> Vec<RowOp> {
-    reduce_with_fallback(matrix, greedy_reduction, gaussian_elimination)
+    reduce_with_fallback(matrix, pmh_reduction, greedy_reduction)
 }
 
 /// Synthesize an optimized CNOT circuit from a target matrix

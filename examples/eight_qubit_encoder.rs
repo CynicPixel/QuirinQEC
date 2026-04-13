@@ -171,27 +171,17 @@ fn main() {
         depth_saved
     );
 
-    // ── Equivalence verification via GF(2) matrix ───────────────────────────
-    println!("\n── GF(2) Equivalence Verification ─────────────────────");
-
-    // Collect only CNOT gates from both circuits (Hadamards are verified
-    // structurally by the optimizer's internal check)
-    let orig_cnots: Vec<Gate> = circuit
-        .gates()
-        .iter()
-        .filter(|g| matches!(g, Gate::CNOT(_, _)))
-        .cloned()
-        .collect();
-    let opt_cnots: Vec<Gate> = optimized
-        .gates()
-        .iter()
-        .filter(|g| matches!(g, Gate::CNOT(_, _)))
-        .cloned()
-        .collect();
-
-    let equivalent = verify_cnot_equivalence(&orig_cnots, &opt_cnots, 8);
+    // ── Equivalence verification via unitary oracle ─────────────────────────
+    // Full-circuit comparison (spans H barriers). The previous version
+    // of this example filtered out H gates and compared CNOT-only
+    // sequences via GF(2) — that's a weaker check that misses any
+    // rewrite involving Hadamards. The unitary oracle compiles both
+    // circuits into 2ⁿ × 2ⁿ complex matrices and checks equality up
+    // to global phase.
+    println!("\n── Unitary Equivalence Verification ────────────────────");
+    let equivalent = verify_circuit_equivalence(&circuit, &optimized);
     println!(
-        "  CNOT transformation preserved: {}",
+        "  Full-circuit equivalence up to global phase: {}",
         if equivalent { "✓ YES" } else { "✗ NO — SEMANTIC MISMATCH" }
     );
     assert!(
@@ -222,22 +212,9 @@ mod tests {
         let circuit = build_circuit();
         let optimized = optimize_circuit(&circuit, 20);
 
-        let orig_cnots: Vec<Gate> = circuit
-            .gates()
-            .iter()
-            .filter(|g| matches!(g, Gate::CNOT(_, _)))
-            .cloned()
-            .collect();
-        let opt_cnots: Vec<Gate> = optimized
-            .gates()
-            .iter()
-            .filter(|g| matches!(g, Gate::CNOT(_, _)))
-            .cloned()
-            .collect();
-
         assert!(
-            verify_cnot_equivalence(&orig_cnots, &opt_cnots, 8),
-            "Optimized circuit must be GF(2)-equivalent to the original"
+            verify_circuit_equivalence(&circuit, &optimized),
+            "Optimized circuit must be unitarily equivalent to the original"
         );
     }
 

@@ -102,8 +102,8 @@ fn main() {
     println!("Before: {}", circuit.count_gates());  // 3 CNOTs
     println!("After:  {}", optimized.count_gates()); // 2 CNOTs
 
-    // Verify equivalence via GF(2) matrix
-    assert!(verify_cnot_equivalence(circuit.gates(), optimized.gates(), 3));
+    // Verify equivalence as unitaries (up to global phase)
+    assert!(verify_circuit_equivalence(&circuit, &optimized));
 }
 ```
 
@@ -118,7 +118,7 @@ quirin/
 ├── CNOT_Rewrite_Set.txt       # Reference: full rewrite rule catalogue
 │
 ├── src/
-│   ├── lib.rs                 # Public API: optimize_circuit(), verify_cnot_equivalence()
+│   ├── lib.rs                 # Public API: optimize_circuit(), verify_circuit_equivalence()
 │   ├── tests.rs               # 30 integration tests (pipeline, equivalence, edge cases)
 │   │
 │   ├── circuit/
@@ -479,6 +479,14 @@ impl CostFunction<QuantumCircuit> for DepthCost {
 The `optimize_with_egg()` function prints iteration count, e-graph size, and best cost automatically.
 
 ### Verify Circuit Equivalence
+
+Whole-circuit unitary equivalence (spans H barriers, up to global phase):
+
+```rust
+assert!(verify_circuit_equivalence(&original, &optimized));
+```
+
+GF(2) matrix check (faster, but only valid for CNOT-only subsequences):
 
 ```rust
 let m1 = cnot_sequence_to_matrix(&original_gates, n);

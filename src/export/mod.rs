@@ -7,5 +7,6 @@ mod optimization_result;
 
 pub use optimization_result::{
     OptimizationResult, ResultMetadata, CircuitSnapshot,
-    GateCount, build_result
+    GateCount, build_result, build_result_full,
+    Stage2Result, build_stage2_result,
 };

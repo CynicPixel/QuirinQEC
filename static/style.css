@@ -185,6 +185,13 @@ button:hover {
     color: var(--primary);
 }
 
+.stat-sub {
+    color: var(--text-muted);
+    font-size: 0.75rem;
+    margin-top: 0.35rem;
+    min-height: 1em;
+}
+
 .circuit-links {
     display: flex;
     gap: 1rem;

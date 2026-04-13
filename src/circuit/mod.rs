@@ -242,10 +242,10 @@ mod tests {
         let mut circuit = Circuit::new(3);
         // Default state is Unknown
         assert_eq!(circuit.get_initial_state(0), &QubitState::Unknown);
-        
+
         circuit.set_initial_state(0, QubitState::Zero);
         assert_eq!(circuit.get_initial_state(0), &QubitState::Zero);
-        
+
         circuit.set_initial_state(1, QubitState::Plus);
         assert_eq!(circuit.get_initial_state(1), &QubitState::Plus);
     }

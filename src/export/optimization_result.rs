@@ -3,7 +3,7 @@
 use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
 use crate::circuit::{Circuit, Gate, QubitState};
-use crate::instrumentation::OptimizationTelemetry;
+use crate::instrumentation::{OptimizationTelemetry, Stage2Telemetry};
 
 /// Complete optimization result suitable for UI consumption
 #[derive(Debug, Serialize, Deserialize)]
@@ -11,6 +11,11 @@ pub struct OptimizationResult {
     pub metadata: ResultMetadata,
     pub input_circuit: CircuitSnapshot,
     pub output_circuit: CircuitSnapshot,
+    /// Post-egg / pre-Stage-2 intermediate circuit. Populated only by the
+    /// full-pipeline endpoint so the frontend can render the Stage 1 card
+    /// and the Stage 2 CNOTs-In/Out delta from a single response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage1_output_circuit: Option<CircuitSnapshot>,
     pub telemetry: OptimizationTelemetry,
 }
 
@@ -40,6 +45,10 @@ pub struct CircuitSnapshot {
     pub initial_states: HashMap<usize, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quirk_url: Option<String>,
+    /// Raw Quirk JSON string — used by the frontend to feed Stage 1 output
+    /// into Stage 2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quirk_json: Option<String>,
 }
 
 /// Serialized gate representation
@@ -78,7 +87,69 @@ pub fn build_result(
         },
         input_circuit: circuit_to_snapshot(input),
         output_circuit: circuit_to_snapshot(output),
+        stage1_output_circuit: None,
         telemetry,
+    }
+}
+
+/// Build an `OptimizationResult` for the full-pipeline endpoint, carrying the
+/// post-egg intermediate circuit alongside the final Stage 2 output. The
+/// frontend uses the intermediate to paint the Stage 1 card and the Stage 2
+/// "CNOTs In → Out" delta from a single `/api/optimize` response.
+pub fn build_result_full(
+    input: &Circuit,
+    after_egg: &Circuit,
+    final_circuit: &Circuit,
+    telemetry: OptimizationTelemetry,
+    egg_iterations: usize,
+) -> OptimizationResult {
+    let timestamp = chrono::Utc::now().to_rfc3339();
+
+    OptimizationResult {
+        metadata: ResultMetadata {
+            quirin_version: env!("CARGO_PKG_VERSION").to_string(),
+            timestamp,
+            egg_iterations,
+        },
+        input_circuit: circuit_to_snapshot(input),
+        output_circuit: circuit_to_snapshot(final_circuit),
+        stage1_output_circuit: Some(circuit_to_snapshot(after_egg)),
+        telemetry,
+    }
+}
+
+/// Stage 2 optimization result (commutation grouping + GF(2) synthesis).
+///
+/// Returned by the `/api/optimize/stage2` endpoint. Input is the post-Stage-1
+/// circuit the client sends back as Quirk JSON; output is the final
+/// synthesized circuit.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Stage2Result {
+    pub metadata: ResultMetadata,
+    pub input_circuit: CircuitSnapshot,
+    pub output_circuit: CircuitSnapshot,
+    pub stage2_telemetry: Stage2Telemetry,
+}
+
+/// Build a `Stage2Result` from the Stage-2 input (post-egg circuit), the
+/// final circuit, and the Stage 2 telemetry record.
+pub fn build_stage2_result(
+    input: &Circuit,
+    output: &Circuit,
+    stage2_telemetry: Stage2Telemetry,
+) -> Stage2Result {
+    let timestamp = chrono::Utc::now().to_rfc3339();
+
+    Stage2Result {
+        metadata: ResultMetadata {
+            quirin_version: env!("CARGO_PKG_VERSION").to_string(),
+            timestamp,
+            // Stage 2 doesn't run egg, so `egg_iterations` is meaningless here.
+            egg_iterations: 0,
+        },
+        input_circuit: circuit_to_snapshot(input),
+        output_circuit: circuit_to_snapshot(output),
+        stage2_telemetry,
     }
 }
 
@@ -101,6 +172,7 @@ fn circuit_to_snapshot(circuit: &Circuit) -> CircuitSnapshot {
         .collect();
 
     let quirk_url = crate::quirk::to_quirk_url(circuit).ok();
+    let quirk_json = crate::quirk::to_quirk_json(circuit).ok();
 
     CircuitSnapshot {
         num_qubits: circuit.num_qubits,
@@ -108,6 +180,7 @@ fn circuit_to_snapshot(circuit: &Circuit) -> CircuitSnapshot {
         gates,
         initial_states,
         quirk_url,
+        quirk_json,
     }
 }
 

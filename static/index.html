@@ -30,7 +30,15 @@
                     <label for="iterations">Iterations:</label>
                     <input type="number" id="iterations" value="20" min="1" max="100">
                 </div>
-                <button class="btn-primary" onclick="optimizeCircuit()">🚀 Optimize Circuit</button>
+                <button class="btn-primary" onclick="optimizeCircuit()">🚀 Run Full Pipeline</button>
+                <div class="button-group" style="margin-top: 0.5rem;">
+                    <button id="btnStage1" onclick="runStage1()" style="flex:1;">
+                        ① Run Stage 1 (egg)
+                    </button>
+                    <button id="btnStage2" onclick="runStage2()" style="flex:1;">
+                        ② Run Stage 2 (matrix)
+                    </button>
+                </div>
                 <div id="status" class="status"></div>
             </div>
 
@@ -42,18 +50,22 @@
                         <div class="stat-card">
                             <div class="stat-label">Input Gates</div>
                             <div class="stat-value" id="inputGates">-</div>
+                            <div class="stat-sub" id="inputGatesBreakdown"></div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-label">Output Gates</div>
                             <div class="stat-value" id="outputGates">-</div>
+                            <div class="stat-sub" id="outputGatesBreakdown"></div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-label">Reduction</div>
                             <div class="stat-value" id="reduction">-</div>
+                            <div class="stat-sub" id="reductionBreakdown"></div>
                         </div>
                         <div class="stat-card">
                             <div class="stat-label">Time</div>
                             <div class="stat-value" id="time">-</div>
+                            <div class="stat-sub" id="timeBreakdown"></div>
                         </div>
                     </div>
 
@@ -66,6 +78,102 @@
                         </a>
                     </div>
                 </div>
+            </div>
+
+            <!-- Stage 1 Result Panel -->
+            <div class="card" id="stage1Card" style="display:none;">
+                <h2>① Stage 1 — egg Equality Saturation</h2>
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div class="stat-label">Input Gates</div>
+                        <div class="stat-value" id="s1InputGates">-</div>
+                        <div class="stat-sub" id="s1InputBreakdown"></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Output Gates</div>
+                        <div class="stat-value" id="s1OutputGates">-</div>
+                        <div class="stat-sub" id="s1OutputBreakdown"></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Reduction</div>
+                        <div class="stat-value" id="s1Reduction">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Time (ms)</div>
+                        <div class="stat-value" id="s1Time">-</div>
+                    </div>
+                </div>
+                <div class="circuit-links">
+                    <a id="s1QuirkLink" href="#" target="_blank" class="quirk-link">
+                        🔗 View Stage 1 Output in Quirk
+                    </a>
+                    <button onclick="copyStage1Json()" class="quirk-link" style="cursor:pointer;">
+                        📋 Copy Stage 1 Quirk JSON
+                    </button>
+                    <button onclick="feedAsInput('stage1')" class="quirk-link" style="cursor:pointer;"
+                            title="Load this Stage 1 output into the input box so you can run any stage on it next.">
+                        ↻ Use as Input
+                    </button>
+                </div>
+                <div id="s1Circuit" class="circuit-display" style="margin-top: 1rem;"></div>
+            </div>
+
+            <!-- Stage 2 Result Panel -->
+            <div class="card" id="stage2Card" style="display:none;">
+                <h2>② Stage 2 — Commutation Grouping + GF(2) Synthesis</h2>
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div class="stat-label">Input Gates</div>
+                        <div class="stat-value" id="s2InputGates">-</div>
+                        <div class="stat-sub" id="s2InputBreakdown"></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Output Gates</div>
+                        <div class="stat-value" id="s2OutputGates">-</div>
+                        <div class="stat-sub" id="s2OutputBreakdown"></div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Reduction</div>
+                        <div class="stat-value" id="s2Reduction">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Time (ms)</div>
+                        <div class="stat-value" id="s2Time">-</div>
+                    </div>
+                </div>
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div class="stat-label">R4/R5 Removed</div>
+                        <div class="stat-value" id="s2R4">-</div>
+                    </div>
+                    <div class="stat-card"
+                         title="Number of maximal commuting CNOT partitions after the R4/R5 post-pass. Two CNOTs commute only when disjoint, same control, or same target; H/CZ gates on touched qubits split groups; CNOTs with no commuting neighbor become singletons.">
+                        <div class="stat-label">Commuting Groups (post R4)</div>
+                        <div class="stat-value" id="s2Groups">-</div>
+                    </div>
+                    <div class="stat-card"
+                         title="CNOT count of the largest commuting partition fed into GF(2) synthesis. Not the same as a visual cluster in the diagram.">
+                        <div class="stat-label">Largest Group (CNOTs)</div>
+                        <div class="stat-value" id="s2LargestGroup">-</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-label">Synthesis Before → After</div>
+                        <div class="stat-value" id="s2SynthDelta">-</div>
+                    </div>
+                </div>
+                <div class="circuit-links">
+                    <a id="s2QuirkLink" href="#" target="_blank" class="quirk-link">
+                        🔗 View Stage 2 Output in Quirk
+                    </a>
+                    <button onclick="copyStage2Json()" class="quirk-link" style="cursor:pointer;">
+                        📋 Copy Stage 2 Quirk JSON
+                    </button>
+                    <button onclick="feedAsInput('stage2')" class="quirk-link" style="cursor:pointer;"
+                            title="Load this Stage 2 output into the input box so you can run any stage on it next (including Stage 1 for reverse-order experiments).">
+                        ↻ Use as Input
+                    </button>
+                </div>
+                <div id="s2Circuit" class="circuit-display" style="margin-top: 1rem;"></div>
             </div>
 
             <!-- Visualization Section -->
