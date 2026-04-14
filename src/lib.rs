@@ -76,29 +76,21 @@ pub fn optimize_circuit(circuit: &Circuit, egg_iterations: usize) -> Circuit {
              original_counts.cnot + original_counts.h + original_counts.cz);
 
     // --- Stage 1: Equality saturation ---
-    // R4/R5 fire as egg rules via ZeroQubit/PlusQubit state markers.
-    // Propagation rules commute marked CNOTs leftward so R4/R5 can trigger
-    // across multiple saturation iterations.
+    // R4/R5 fire as egg rules via flow-sensitive state tokens
+    // (tok_zero / tok_one / tok_plus / tok_minus) seeded from the circuit's
+    // declared initial states. Tokens propagate rightward through disjoint
+    // gates so R4/R5 can trigger across multiple saturation iterations as
+    // R6/R9 rearrange the circuit.
     let after_egg = optimize_with_egg(circuit, egg_iterations);
     let egg_counts = after_egg.count_gates();
     println!("After egg saturation: {} CNOTs, {} H gates", egg_counts.cnot, egg_counts.h);
-
-    // --- Stage 1.5: State-aware R4/R5 post-pass ---
-    // Walk the extracted circuit tracking |0⟩/|+⟩ states and prune CNOTs that
-    // became identity after egg rearranged gate order.
-    let after_r4 = r4_postpass(&after_egg);
-    let r4_counts = after_r4.count_gates();
-    if r4_counts.cnot < egg_counts.cnot {
-        println!("After R4/R5 post-pass: {} CNOTs (removed {})",
-                 r4_counts.cnot, egg_counts.cnot - r4_counts.cnot);
-    }
 
     // --- Stage 2: Commutation-DAG grouping + GF(2) synthesis ---
     // Abandon the island abstraction. Cluster CNOTs that can legally
     // reach a common anchor under the full commutation ruleset
     // (disjoint, same control, same target) and synthesize each cluster
     // with PMH.
-    let final_circuit = synthesize_via_commuting_groups(&after_r4);
+    let final_circuit = synthesize_via_commuting_groups(&after_egg);
 
     // Full-pipeline unitary-equivalence assertion. This is the "hot
     // path" wiring — in debug builds every call to `optimize_circuit`
@@ -140,63 +132,6 @@ pub fn optimize_circuit(circuit: &Circuit, egg_iterations: usize) -> Circuit {
     println!("=== Pipeline complete ===\n");
 
     final_circuit
-}
-
-/// State-aware R4/R5 post-pass.
-///
-/// Walks the circuit in gate order tracking each qubit's known state:
-/// - **R4**: CNOT(c, t) with c == |0⟩ is identity — dropped.
-/// - **R5**: CNOT(c, t) with t == |+⟩ is identity — dropped.
-/// - Non-identity CNOT invalidates the target's state (control unchanged).
-/// - H(q) swaps |0⟩ ↔ |+⟩ (and |1⟩ ↔ |-⟩) on its qubit.
-///
-/// Preserves gate order for everything that survives.
-pub fn r4_postpass(circuit: &Circuit) -> Circuit {
-    let mut out = Circuit::new(circuit.num_qubits);
-    out.initial_states = circuit.initial_states.clone();
-
-    // Local tracked state per qubit, seeded from the circuit's initial states.
-    let mut state: Vec<QubitState> = (0..circuit.num_qubits)
-        .map(|q| circuit.get_initial_state(q).clone())
-        .collect();
-
-    for gate in circuit.gates() {
-        match gate {
-            Gate::CNOT(c, t) => {
-                // R4: control is |0⟩ — CNOT acts as identity.
-                if state[*c] == QubitState::Zero {
-                    continue;
-                }
-                // R5: target is |+⟩ — CNOT acts as identity.
-                if state[*t] == QubitState::Plus {
-                    continue;
-                }
-                // Otherwise: real CNOT. Target state becomes unknown unless
-                // we can reason about the specific control/target combo.
-                state[*t] = QubitState::Unknown;
-                out.add_gate(gate.clone());
-            }
-            Gate::H(q) => {
-                state[*q] = match state[*q] {
-                    QubitState::Zero => QubitState::Plus,
-                    QubitState::Plus => QubitState::Zero,
-                    QubitState::One => QubitState::Minus,
-                    QubitState::Minus => QubitState::One,
-                    QubitState::Unknown => QubitState::Unknown,
-                };
-                out.add_gate(gate.clone());
-            }
-            Gate::CZ(a, b) => {
-                // CZ leaves |0⟩ and |+⟩ unchanged only when both are |0⟩ or similar;
-                // conservatively invalidate both qubits.
-                state[*a] = QubitState::Unknown;
-                state[*b] = QubitState::Unknown;
-                out.add_gate(gate.clone());
-            }
-        }
-    }
-
-    out
 }
 
 /// Two CNOTs commute iff any of the three valid CNOT-CNOT swap rules holds:

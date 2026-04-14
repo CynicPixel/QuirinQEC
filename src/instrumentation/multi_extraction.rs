@@ -33,8 +33,10 @@ impl CostFunction<QuantumCircuit> for DepthCost {
             QuantumCircuit::H(_) => 10,
             QuantumCircuit::Qubit(_) => 0,
             QuantumCircuit::Identity => 0,
-            QuantumCircuit::ZeroQubit(_) => 0,
-            QuantumCircuit::PlusQubit(_) => 0,
+            QuantumCircuit::TokZero(_) => 0,
+            QuantumCircuit::TokOne(_) => 0,
+            QuantumCircuit::TokPlus(_) => 0,
+            QuantumCircuit::TokMinus(_) => 0,
             QuantumCircuit::Seq([l, r]) => {
                 // Sequential: depth adds (not concurrent)
                 costs(*l) + costs(*r)
@@ -58,8 +60,10 @@ impl CostFunction<QuantumCircuit> for TotalGateCost {
             QuantumCircuit::H(_) => 1,
             QuantumCircuit::Qubit(_) => 0,
             QuantumCircuit::Identity => 0,
-            QuantumCircuit::ZeroQubit(_) => 0,
-            QuantumCircuit::PlusQubit(_) => 0,
+            QuantumCircuit::TokZero(_) => 0,
+            QuantumCircuit::TokOne(_) => 0,
+            QuantumCircuit::TokPlus(_) => 0,
+            QuantumCircuit::TokMinus(_) => 0,
             QuantumCircuit::Seq([l, r]) => {
                 return costs(*l) + costs(*r);
             }
@@ -83,8 +87,10 @@ impl CostFunction<QuantumCircuit> for CnotPriorityCost {
             QuantumCircuit::H(_) => 1,      // Low cost - H is cheap
             QuantumCircuit::Qubit(_) => 0,
             QuantumCircuit::Identity => 0,
-            QuantumCircuit::ZeroQubit(_) => 0,
-            QuantumCircuit::PlusQubit(_) => 0,
+            QuantumCircuit::TokZero(_) => 0,
+            QuantumCircuit::TokOne(_) => 0,
+            QuantumCircuit::TokPlus(_) => 0,
+            QuantumCircuit::TokMinus(_) => 0,
             QuantumCircuit::Seq([l, r]) => {
                 return costs(*l) + costs(*r);
             }

@@ -19,10 +19,12 @@ pub struct OptimizationTelemetry {
     pub stage2: Option<Stage2Telemetry>,
 }
 
-/// Stage 2 telemetry: R4/R5 post-pass + commutation grouping + GF(2) synthesis.
+/// Stage 2 telemetry: commutation grouping + GF(2) synthesis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Stage2Telemetry {
-    /// CNOTs removed by the R4/R5 state-tracking post-pass.
+    /// Always 0 — kept for JSON backwards compatibility with older frontends.
+    /// The R4/R5 post-pass was retired when R4/R5 moved into egg as the
+    /// flow-sensitive state-token rules; there is no Stage-1.5 anymore.
     pub r4_removed: usize,
     /// Number of commuting CNOT groups discovered.
     pub group_count: usize,
@@ -71,24 +73,23 @@ pub fn capture_stage1(
     (after_egg, telemetry)
 }
 
-/// Run Stage 2 only (R4/R5 post-pass + commutation grouping + GF(2)
-/// synthesis) on a circuit that has already passed through Stage 1.
+/// Run Stage 2 only (commutation grouping + GF(2) synthesis) on a circuit
+/// that has already passed through Stage 1.
+///
+/// R4/R5 are now egg rules, so there is no Stage-1.5 post-pass: the circuit
+/// that comes out of Stage 1 feeds straight into the GF(2) synthesiser.
 ///
 /// Returns the final optimized circuit and a standalone Stage 2 telemetry
 /// record (not wrapped in [`OptimizationTelemetry`]).
 pub fn capture_stage2(circuit_after_egg: &Circuit) -> (Circuit, Stage2Telemetry) {
     let start = Instant::now();
     let input_gate_count = circuit_after_egg.gates().len();
-    let input_cnots = circuit_after_egg.count_gates().cnot;
-
-    let after_r4 = crate::r4_postpass(circuit_after_egg);
-    let r4_removed = input_cnots.saturating_sub(after_r4.count_gates().cnot);
 
     let (optimized, stage2_stats): (Circuit, Stage2Stats) =
-        crate::synthesize_via_commuting_groups_instrumented(&after_r4);
+        crate::synthesize_via_commuting_groups_instrumented(circuit_after_egg);
 
     let telemetry = Stage2Telemetry {
-        r4_removed,
+        r4_removed: 0,
         group_count: stage2_stats.group_count,
         largest_group_size: stage2_stats.largest_group_size,
         cnot_count_before_synthesis: stage2_stats.cnot_count_before_synthesis,

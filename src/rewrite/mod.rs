@@ -2,9 +2,14 @@
 //!
 //! Applies rewrite rules (R4/R5 state-dependent, R6/R10 mirror, R9 commutation,
 //! CNOT-H commutation, H cancellation) via egg's e-graph to minimize gate count.
-//! R4/R5 fire during saturation through `ZeroQubit`/`PlusQubit` state markers
-//! encoded in the expression, with propagation rules that commute marked CNOTs
-//! leftward so elimination triggers across multiple iterations.
+//!
+//! State-dependent R4/R5 fire during saturation through **flow-sensitive state
+//! tokens** (`tok_zero`, `tok_one`, `tok_plus`, `tok_minus`) placed at the head
+//! of the seq tree. Tokens propagate rightward through disjoint gates, transform
+//! under H, die when their qubit is touched in a state-destroying way, and
+//! absorb their target CNOT when the gate is identity (R4 on |0⟩ control, R5 on
+//! |+⟩ target). This lets R4/R5 fire dynamically as R6/R9 rearrange the circuit
+//! mid-saturation.
 //!
 //! The e-graph uses binary `seq(left, right)` so associativity rewrites expose
 //! any sub-sequence to pattern matching.
@@ -25,9 +30,14 @@ define_language! {
         "seq" = Seq([Id; 2]),       // Binary sequential composition
         "id" = Identity,             // Identity (no-op)
         Qubit(i32),                  // Qubit index constant
-        // State markers for R4/R5 rules - encode known initial states
-        "zero" = ZeroQubit(Id),     // Qubit known to be |0⟩ (enables R4)
-        "plus" = PlusQubit(Id),     // Qubit known to be |+⟩ (enables R5)
+        // Flow-sensitive state tokens. Each wraps a Qubit(n) id and asserts
+        // "at this point in the seq, qubit n is in state S". Rules propagate
+        // these tokens rightward through gates, firing R4/R5 when they meet
+        // a CNOT whose relevant wire is the token's qubit.
+        "tok_zero"  = TokZero(Id),  // qubit is |0⟩ here (enables R4 on control side)
+        "tok_one"   = TokOne(Id),   // qubit is |1⟩ here
+        "tok_plus"  = TokPlus(Id),  // qubit is |+⟩ here (enables R5 on target side)
+        "tok_minus" = TokMinus(Id), // qubit is |-⟩ here
     }
 }
 
@@ -47,8 +57,13 @@ impl CostFunction<QuantumCircuit> for CnotCost {
             QuantumCircuit::H(_) => 1,      // Small cost — prefer fewer H gates
             QuantumCircuit::Qubit(_) => 0,
             QuantumCircuit::Identity => 0,
-            QuantumCircuit::ZeroQubit(_) => 0, // State markers have no cost
-            QuantumCircuit::PlusQubit(_) => 0,
+            // State tokens are extraction-invisible (cost 0). They neither
+            // bias the extractor toward nor away from representatives that
+            // still carry them; expr_to_circuit strips them.
+            QuantumCircuit::TokZero(_) => 0,
+            QuantumCircuit::TokOne(_) => 0,
+            QuantumCircuit::TokPlus(_) => 0,
+            QuantumCircuit::TokMinus(_) => 0,
             QuantumCircuit::Seq([l, r]) => {
                 return costs(*l) + costs(*r);
             }
@@ -73,14 +88,20 @@ enum RuleTier {
 fn classify_rule(name: &str) -> RuleTier {
     if name.starts_with("seq-assoc") {
         RuleTier::Associativity
+    } else if name.starts_with("tok-") && name.contains("-past-") {
+        // Token disjoint-propagation: frequent, throttle-able commutation.
+        RuleTier::Commutation
     } else if name.starts_with("r4-")
         || name.starts_with("r5-")
         || name.starts_with("r6-")
+        || name.starts_with("tok-")
         || name.starts_with("cnot-mirror")
         || name.starts_with("cnot-reverse")
         || name.starts_with("h-cancel")
         || name.starts_with("id-")
     {
+        // Absorption / kill / H-basis-transform are all state-consuming: treat
+        // as Reduction (unthrottled) so they fire whenever R6 exposes them.
         RuleTier::Reduction
     } else {
         RuleTier::Commutation
@@ -244,13 +265,19 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
         rw!("h-cancel";
             "(seq (h ?a) (h ?a))" => "id"),
 
-        // ===== R4/R5: State-dependent CNOT elimination =====
-        // R4: CNOT with control |0⟩ is identity
-        rw!("r4-eliminate-control-zero";
-            "(cnot (zero ?c) ?t)" => "id"),
-        // R5: CNOT with target |+⟩ is identity
-        rw!("r5-eliminate-target-plus";
-            "(cnot ?c (plus ?t))" => "id"),
+        // ===== R4/R5: State-dependent CNOT elimination (token absorption) =====
+        // Tokens sit at the head of the seq tree (see circuit_to_expr) and
+        // propagate rightward via the tok-*-past-* rules below. Absorption
+        // fires whenever a token meets a CNOT whose relevant wire is the
+        // token's qubit; the gate vanishes and the token survives because
+        // R4/R5 identities leave the qubit's state intact.
+        // R4: (tok_zero q) then CNOT(q, _) → identity; token survives.
+        rw!("r4-absorb-ctrl-zero";
+            "(seq (tok_zero ?q) (cnot ?q ?t))" => "(tok_zero ?q)"),
+        // R5: (tok_plus q) then CNOT(_, q) → identity; token survives.
+        // The ?c ≠ ?q case is the meaningful one (a CNOT(q,q) is ill-formed).
+        rw!("r5-absorb-tgt-plus";
+            "(seq (tok_plus ?q) (cnot ?c ?q))" => "(tok_plus ?q)"),
 
         // ===== R6/R10: CNOT Mirroring (3→2) =====
         // CX(a,b) CX(b,c) CX(a,b) → CX(b,c) CX(a,c)
@@ -379,87 +406,164 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
         rules.push(same_targ_rule);
     }
 
-    // ===== Zero-control CNOT propagation =====
-    // A CNOT with zero-control can commute past ANY disjoint gate (aggressive)
-    // This helps move zero-control CNOTs toward circuit start where R4 can fire
+    // ===== State-token propagation rules =====
+    // Tokens live at the head of the seq tree (see `circuit_to_expr`) and
+    // propagate rightward through disjoint gates, transform under H, die when
+    // their qubit is touched in a state-destroying way, and — for TokZero /
+    // TokPlus — absorb their target CNOT when the gate is identity (R4 / R5).
+    //
+    // These let R4/R5 fire dynamically as R6/R9 rearrange the circuit during
+    // saturation, instead of only against the static initial ordering.
     {
         let vq: Var = "?q".parse().unwrap();
+        let vt: Var = "?t".parse().unwrap();
+        let vx: Var = "?x".parse().unwrap();
 
-        // Zero-control CNOT past another CNOT (when disjoint)
-        let zero_past_cnot = Rewrite::new(
-            "zero-control-past-cnot",
-            "(seq (cnot ?c ?d) (cnot (zero ?q) ?b))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+        // -- TokZero: |0⟩ as control absorbs; as target kills the token. --
+        // Tok_zero q, CNOT(c, q)  [c ≠ q]  → CNOT(c, q)  (token dies)
+        rules.push(Rewrite::new(
+            "tok-zero-kill-on-target",
+            "(seq (tok_zero ?q) (cnot ?c ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    egraph.find(subst[vc]) != egraph.find(subst[vq])
+                },
+                applier: "(cnot ?c ?q)".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap());
+        // H on q: |0⟩ → |+⟩, token type flips.
+        rules.push(rw!("tok-zero-h-transform";
+            "(seq (tok_zero ?q) (h ?q))" => "(seq (h ?q) (tok_plus ?q))"));
+        // Past disjoint H.
+        rules.push(Rewrite::new(
+            "tok-zero-past-h",
+            "(seq (tok_zero ?q) (h ?x))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    egraph.find(subst[vq]) != egraph.find(subst[vx])
+                },
+                applier: "(seq (h ?x) (tok_zero ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap());
+        // Past disjoint CNOT.
+        rules.push(Rewrite::new(
+            "tok-zero-past-cnot",
+            "(seq (tok_zero ?q) (cnot ?c ?t))".parse::<Pattern<QuantumCircuit>>().unwrap(),
             ConditionalApplier {
                 condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
                     let q = egraph.find(subst[vq]);
-                    let b = egraph.find(subst[vb]);
-                    let c = egraph.find(subst[vc]);
-                    let d = egraph.find(subst[vd]);
-                    // Disjoint: zero-qubit not in {c,d} and b not in {c,d}
-                    q != c && q != d && b != c && b != d
+                    q != egraph.find(subst[vc]) && q != egraph.find(subst[vt])
                 },
-                applier: "(seq (cnot (zero ?q) ?b) (cnot ?c ?d))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+                applier: "(seq (cnot ?c ?t) (tok_zero ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
             },
-        ).unwrap();
-        rules.push(zero_past_cnot);
+        ).unwrap());
 
-        // Zero-control CNOT past H gate (when disjoint)
-        let zero_past_h = Rewrite::new(
-            "zero-control-past-h",
-            "(seq (h ?c) (cnot (zero ?q) ?b))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+        // -- TokPlus: |+⟩ as target absorbs; as control kills the token. --
+        // Tok_plus q, CNOT(q, t)  →  CNOT(q, t)  (token dies under phase kickback risk)
+        rules.push(rw!("tok-plus-kill-on-control";
+            "(seq (tok_plus ?q) (cnot ?q ?t))" => "(cnot ?q ?t)"));
+        // H on q: |+⟩ → |0⟩.
+        rules.push(rw!("tok-plus-h-transform";
+            "(seq (tok_plus ?q) (h ?q))" => "(seq (h ?q) (tok_zero ?q))"));
+        // Past disjoint H.
+        rules.push(Rewrite::new(
+            "tok-plus-past-h",
+            "(seq (tok_plus ?q) (h ?x))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    egraph.find(subst[vq]) != egraph.find(subst[vx])
+                },
+                applier: "(seq (h ?x) (tok_plus ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap());
+        // Past disjoint CNOT.
+        rules.push(Rewrite::new(
+            "tok-plus-past-cnot",
+            "(seq (tok_plus ?q) (cnot ?c ?t))".parse::<Pattern<QuantumCircuit>>().unwrap(),
             ConditionalApplier {
                 condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
                     let q = egraph.find(subst[vq]);
-                    let b = egraph.find(subst[vb]);
-                    let c = egraph.find(subst[vc]);
-                    // Disjoint: zero-qubit and target not equal to H qubit
-                    q != c && b != c
+                    q != egraph.find(subst[vc]) && q != egraph.find(subst[vt])
                 },
-                applier: "(seq (cnot (zero ?q) ?b) (h ?c))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+                applier: "(seq (cnot ?c ?t) (tok_plus ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
             },
-        ).unwrap();
-        rules.push(zero_past_h);
-    }
+        ).unwrap());
 
-    // ===== Plus-target CNOT propagation =====
-    // Similar aggressive commutation for plus-target CNOTs
-    {
-        let vq: Var = "?q".parse().unwrap();
-
-        // Plus-target CNOT past another CNOT (when disjoint)
-        let plus_past_cnot = Rewrite::new(
-            "plus-target-past-cnot",
-            "(seq (cnot ?c ?d) (cnot ?a (plus ?q)))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+        // -- TokOne: no absorption; dies on any touch; commutes through disjoint. --
+        // Preserved primarily so H crossings on |1⟩ initials stay well-typed
+        // (|1⟩ → H → |−⟩, which may loop back to |1⟩ under a second H).
+        rules.push(rw!("tok-one-kill-on-control";
+            "(seq (tok_one ?q) (cnot ?q ?t))" => "(cnot ?q ?t)"));
+        rules.push(Rewrite::new(
+            "tok-one-kill-on-target",
+            "(seq (tok_one ?q) (cnot ?c ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
             ConditionalApplier {
                 condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
-                    let a = egraph.find(subst[va]);
-                    let q = egraph.find(subst[vq]);
-                    let c = egraph.find(subst[vc]);
-                    let d = egraph.find(subst[vd]);
-                    // Disjoint: control and plus-qubit not in {c,d}
-                    a != c && a != d && q != c && q != d
+                    egraph.find(subst[vc]) != egraph.find(subst[vq])
                 },
-                applier: "(seq (cnot ?a (plus ?q)) (cnot ?c ?d))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+                applier: "(cnot ?c ?q)".parse::<Pattern<QuantumCircuit>>().unwrap(),
             },
-        ).unwrap();
-        rules.push(plus_past_cnot);
-
-        // Plus-target CNOT past H gate (when disjoint)
-        let plus_past_h = Rewrite::new(
-            "plus-target-past-h",
-            "(seq (h ?c) (cnot ?a (plus ?q)))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+        ).unwrap());
+        rules.push(rw!("tok-one-h-transform";
+            "(seq (tok_one ?q) (h ?q))" => "(seq (h ?q) (tok_minus ?q))"));
+        rules.push(Rewrite::new(
+            "tok-one-past-h",
+            "(seq (tok_one ?q) (h ?x))".parse::<Pattern<QuantumCircuit>>().unwrap(),
             ConditionalApplier {
                 condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
-                    let a = egraph.find(subst[va]);
-                    let q = egraph.find(subst[vq]);
-                    let c = egraph.find(subst[vc]);
-                    // Disjoint: control and plus-qubit not equal to H qubit
-                    a != c && q != c
+                    egraph.find(subst[vq]) != egraph.find(subst[vx])
                 },
-                applier: "(seq (cnot ?a (plus ?q)) (h ?c))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+                applier: "(seq (h ?x) (tok_one ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
             },
-        ).unwrap();
-        rules.push(plus_past_h);
+        ).unwrap());
+        rules.push(Rewrite::new(
+            "tok-one-past-cnot",
+            "(seq (tok_one ?q) (cnot ?c ?t))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    let q = egraph.find(subst[vq]);
+                    q != egraph.find(subst[vc]) && q != egraph.find(subst[vt])
+                },
+                applier: "(seq (cnot ?c ?t) (tok_one ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap());
+
+        // -- TokMinus: symmetric twin of TokOne. --
+        rules.push(rw!("tok-minus-kill-on-control";
+            "(seq (tok_minus ?q) (cnot ?q ?t))" => "(cnot ?q ?t)"));
+        rules.push(Rewrite::new(
+            "tok-minus-kill-on-target",
+            "(seq (tok_minus ?q) (cnot ?c ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    egraph.find(subst[vc]) != egraph.find(subst[vq])
+                },
+                applier: "(cnot ?c ?q)".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap());
+        rules.push(rw!("tok-minus-h-transform";
+            "(seq (tok_minus ?q) (h ?q))" => "(seq (h ?q) (tok_one ?q))"));
+        rules.push(Rewrite::new(
+            "tok-minus-past-h",
+            "(seq (tok_minus ?q) (h ?x))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    egraph.find(subst[vq]) != egraph.find(subst[vx])
+                },
+                applier: "(seq (h ?x) (tok_minus ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap());
+        rules.push(Rewrite::new(
+            "tok-minus-past-cnot",
+            "(seq (tok_minus ?q) (cnot ?c ?t))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            ConditionalApplier {
+                condition: move |egraph: &mut EGraph<QuantumCircuit, ()>, _eclass: Id, subst: &Subst| {
+                    let q = egraph.find(subst[vq]);
+                    q != egraph.find(subst[vc]) && q != egraph.find(subst[vt])
+                },
+                applier: "(seq (cnot ?c ?t) (tok_minus ?q))".parse::<Pattern<QuantumCircuit>>().unwrap(),
+            },
+        ).unwrap());
     }
 
     rules
@@ -469,15 +573,15 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
 ///
 /// Gates [g1, g2, g3, g4] become: `seq(g1, seq(g2, seq(g3, g4)))`
 ///
-/// State encoding: When a qubit has a known initial state, the FIRST occurrence
-/// of that qubit in its relevant position (control for |0⟩, target for |+⟩) is
-/// wrapped with a state marker. This enables R4/R5 rules during egg saturation.
+/// State encoding: each qubit with a known initial state gets a **state token**
+/// (`tok_zero` / `tok_one` / `tok_plus` / `tok_minus`) prepended to the head
+/// of the seq tree. The token travels rightward through disjoint gates during
+/// egg saturation via the `tok-*-past-*` rules and either absorbs the gate
+/// (R4 / R5) or is killed when its qubit is touched in a state-destroying way.
 ///
 /// NOTE: This function is public to allow instrumentation modules to convert
 /// circuits for analysis purposes.
 pub fn circuit_to_expr(circuit: &Circuit) -> RecExpr<QuantumCircuit> {
-    use std::collections::HashMap;
-
     let mut expr = RecExpr::default();
 
     if circuit.gates.is_empty() {
@@ -485,59 +589,17 @@ pub fn circuit_to_expr(circuit: &Circuit) -> RecExpr<QuantumCircuit> {
         return expr;
     }
 
-    // Track which qubits still have their initial state available
-    // (state is invalidated after being used as target of CNOT or after H)
-    let mut available_zero: HashMap<usize, bool> = HashMap::new();
-    let mut available_plus: HashMap<usize, bool> = HashMap::new();
-
-    for (&qubit, state) in &circuit.initial_states {
-        match state {
-            QubitState::Zero => { available_zero.insert(qubit, true); }
-            QubitState::Plus => { available_plus.insert(qubit, true); }
-            _ => {}
-        }
-    }
-
-    // Build expression for each gate, encoding state markers
+    // Gate chain (right-associated). Each gate has plain Qubit(_) ids — no
+    // per-CNOT state wrapping; flow-sensitive info lives in the prepended
+    // tokens below.
     let gate_ids: Vec<Id> = circuit.gates.iter().filter_map(|gate| {
         match gate {
             Gate::CNOT(c, t) => {
-                // Check if control is known |0⟩ - if so, wrap with ZeroQubit
-                let ctrl_base = expr.add(QuantumCircuit::Qubit(*c as i32));
-                let ctrl = if available_zero.get(c).copied().unwrap_or(false) {
-                    expr.add(QuantumCircuit::ZeroQubit(ctrl_base))
-                } else {
-                    ctrl_base
-                };
-
-                // Check if target is known |+⟩ - if so, wrap with PlusQubit
-                let targ_base = expr.add(QuantumCircuit::Qubit(*t as i32));
-                let targ = if available_plus.get(t).copied().unwrap_or(false) {
-                    expr.add(QuantumCircuit::PlusQubit(targ_base))
-                } else {
-                    targ_base
-                };
-
-                // CNOT on target invalidates the target's state (unless control is |0⟩)
-                // If control is |0⟩, CNOT is identity → target state unchanged
-                let ctrl_is_zero = available_zero.get(c).copied().unwrap_or(false);
-                if !ctrl_is_zero {
-                    // Control not |0⟩ → CNOT actually affects target
-                    available_zero.insert(*t, false);
-                    available_plus.insert(*t, false);
-                }
-                // Note: If control IS |0⟩, target state remains valid (R4 identity)
-
+                let ctrl = expr.add(QuantumCircuit::Qubit(*c as i32));
+                let targ = expr.add(QuantumCircuit::Qubit(*t as i32));
                 Some(expr.add(QuantumCircuit::CNOT([ctrl, targ])))
             }
             Gate::H(q) => {
-                // H transforms basis: |0⟩ → |+⟩, |+⟩ → |0⟩
-                let was_zero = available_zero.get(q).copied().unwrap_or(false);
-                let was_plus = available_plus.get(q).copied().unwrap_or(false);
-
-                available_zero.insert(*q, was_plus);  // |+⟩ → |0⟩
-                available_plus.insert(*q, was_zero);  // |0⟩ → |+⟩
-
                 let qubit = expr.add(QuantumCircuit::Qubit(*q as i32));
                 Some(expr.add(QuantumCircuit::H(qubit)))
             }
@@ -553,30 +615,52 @@ pub fn circuit_to_expr(circuit: &Circuit) -> RecExpr<QuantumCircuit> {
         return expr;
     }
 
-    if gate_ids.len() == 1 {
-        return expr;
-    }
+    // Right-associated gate chain: seq(g1, seq(g2, seq(g3, g4)))
+    let gate_chain = if gate_ids.len() == 1 {
+        gate_ids[0]
+    } else {
+        let mut current = gate_ids[gate_ids.len() - 1];
+        for i in (0..gate_ids.len() - 1).rev() {
+            current = expr.add(QuantumCircuit::Seq([gate_ids[i], current]));
+        }
+        current
+    };
 
-    // Build right-associated binary tree: seq(g1, seq(g2, seq(g3, g4)))
-    let mut current = gate_ids[gate_ids.len() - 1];
-    for i in (0..gate_ids.len() - 1).rev() {
-        current = expr.add(QuantumCircuit::Seq([gate_ids[i], current]));
+    // Prepend one state token per known initial state, in ascending qubit
+    // order for determinism.
+    let mut tokens: Vec<(usize, QubitState)> = circuit.initial_states.iter()
+        .filter_map(|(&q, s)| match s {
+            QubitState::Zero | QubitState::One | QubitState::Plus | QubitState::Minus
+                => Some((q, s.clone())),
+            _ => None,
+        })
+        .collect();
+    tokens.sort_by_key(|(q, _)| *q);
+
+    let mut head = gate_chain;
+    for (q, state) in tokens.into_iter().rev() {
+        let q_id = expr.add(QuantumCircuit::Qubit(q as i32));
+        let tok_id = expr.add(match state {
+            QubitState::Zero => QuantumCircuit::TokZero(q_id),
+            QubitState::One => QuantumCircuit::TokOne(q_id),
+            QubitState::Plus => QuantumCircuit::TokPlus(q_id),
+            QubitState::Minus => QuantumCircuit::TokMinus(q_id),
+            _ => unreachable!("filtered above"),
+        });
+        head = expr.add(QuantumCircuit::Seq([tok_id, head]));
     }
 
     expr
 }
 
-/// Extract a Circuit from an egg expression (handles binary seq tree)
+/// Extract a Circuit from an egg expression (handles binary seq tree).
+/// State tokens are extraction-invisible: they contribute no gate output.
 pub fn expr_to_circuit(expr: &RecExpr<QuantumCircuit>, num_qubits: usize) -> Circuit {
     let mut circuit = Circuit::new(num_qubits);
 
-    /// Unwrap state markers (ZeroQubit/PlusQubit) to get the underlying qubit value
     fn get_qubit(expr: &RecExpr<QuantumCircuit>, id: Id) -> Option<i32> {
         match &expr[id] {
             QuantumCircuit::Qubit(q) => Some(*q),
-            QuantumCircuit::ZeroQubit(inner) | QuantumCircuit::PlusQubit(inner) => {
-                get_qubit(expr, *inner)
-            }
             _ => None,
         }
     }
@@ -604,8 +688,11 @@ pub fn expr_to_circuit(expr: &RecExpr<QuantumCircuit>, num_qubits: usize) -> Cir
             }
             QuantumCircuit::Identity => {}
             QuantumCircuit::Qubit(_) => {}
-            QuantumCircuit::ZeroQubit(_) => {}
-            QuantumCircuit::PlusQubit(_) => {}
+            // State tokens are extraction-invisible.
+            QuantumCircuit::TokZero(_) => {}
+            QuantumCircuit::TokOne(_) => {}
+            QuantumCircuit::TokPlus(_) => {}
+            QuantumCircuit::TokMinus(_) => {}
         }
     }
 
@@ -848,5 +935,71 @@ mod tests {
         let optimized = optimize_with_egg(&circuit, 15);
         let counts = optimized.count_gates();
         assert!(counts.cnot <= 3, "Same-target commutation should work");
+    }
+
+    // ── Token-rewriting regression tests (plan-specified) ──────────────────
+
+    #[test]
+    fn test_tok_zero_dies_on_target_use() {
+        // q0 = |0⟩, CNOT(1,0) then CNOT(0,2). The first CNOT uses q0 as target,
+        // which destroys the |0⟩ state, so the token dies before meeting the
+        // second CNOT. Neither CNOT is removable. Result: both survive.
+        let mut circuit = Circuit::new(3);
+        circuit.set_initial_state(0, QubitState::Zero);
+        circuit.add_gate(Gate::CNOT(1, 0));  // Target q0: token dies here
+        circuit.add_gate(Gate::CNOT(0, 2));  // Control q0, but q0 no longer |0⟩
+
+        let optimized = optimize_with_egg(&circuit, 10);
+        let counts = optimized.count_gates();
+        assert_eq!(counts.cnot, 2,
+            "Both CNOTs must survive — |0⟩ state is destroyed by first target use");
+    }
+
+    #[test]
+    fn test_tok_zero_past_disjoint() {
+        // q0 = |0⟩, CNOT(2,3) then CNOT(0,1). The first CNOT is disjoint from
+        // q0, so the token commutes past, then absorbs the second CNOT via R4.
+        let mut circuit = Circuit::new(4);
+        circuit.set_initial_state(0, QubitState::Zero);
+        circuit.add_gate(Gate::CNOT(2, 3));  // Disjoint from q0
+        circuit.add_gate(Gate::CNOT(0, 1));  // R4: control q0 = |0⟩, removed
+
+        let optimized = optimize_with_egg(&circuit, 10);
+        let counts = optimized.count_gates();
+        assert_eq!(counts.cnot, 1,
+            "Only CNOT(2,3) should survive — tok_zero(q0) commutes past it then absorbs CNOT(0,1)");
+    }
+
+    #[test]
+    fn test_r4_after_h_basis_flip() {
+        // q0 = |0⟩ → H → |+⟩ → H → |0⟩, then CNOT(0, 1).
+        // Two H gates cancel, leaving q0 = |0⟩ for the CNOT → R4 absorbs.
+        let mut circuit = Circuit::new(2);
+        circuit.set_initial_state(0, QubitState::Zero);
+        circuit.add_gate(Gate::H(0));
+        circuit.add_gate(Gate::H(0));
+        circuit.add_gate(Gate::CNOT(0, 1));
+
+        let optimized = optimize_with_egg(&circuit, 15);
+        let counts = optimized.count_gates();
+        assert_eq!(counts.cnot, 0,
+            "After H-cancellation, q0 = |0⟩ so CNOT(0,1) is identity");
+        assert_eq!(counts.h, 0,
+            "Double H on q0 should cancel");
+    }
+
+    #[test]
+    fn test_tok_plus_past_disjoint_absorbs() {
+        // q1 = |+⟩, CNOT(2,3) then CNOT(0,1). Token propagates past disjoint
+        // CNOT(2,3), then absorbs the second CNOT (target q1 = |+⟩).
+        let mut circuit = Circuit::new(4);
+        circuit.set_initial_state(1, QubitState::Plus);
+        circuit.add_gate(Gate::CNOT(2, 3));
+        circuit.add_gate(Gate::CNOT(0, 1));  // R5: target q1 = |+⟩, removed
+
+        let optimized = optimize_with_egg(&circuit, 10);
+        let counts = optimized.count_gates();
+        assert_eq!(counts.cnot, 1,
+            "tok_plus(q1) should commute past disjoint CNOT(2,3) then absorb CNOT(0,1)");
     }
 }
