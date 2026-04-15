@@ -15,7 +15,7 @@
 //! any sub-sequence to pattern matching.
 
 use egg::{*, rewrite as rw};
-use crate::circuit::{Circuit, Gate, QubitState};
+use crate::circuit::{Circuit, Gate, Qubit, QubitState};
 
 // Re-export egg types for instrumentation
 pub use egg::Runner;
@@ -581,6 +581,37 @@ pub fn make_cnot_rules() -> Vec<Rewrite<QuantumCircuit, ()>> {
 ///
 /// NOTE: This function is public to allow instrumentation modules to convert
 /// circuits for analysis purposes.
+/// Will a `tok_zero(q)` reach an absorbing CNOT before being killed? Scans the
+/// gate chain in order, treating H(q) as a parity flip between |0⟩ and |+⟩.
+/// Returns true iff the first CNOT touching q matches the current parity's
+/// absorb role (|0⟩ → control, |+⟩ → target). Gates not touching q are ignored.
+fn tok_zero_can_absorb(gates: &[Gate], q: Qubit) -> bool {
+    let mut flipped = false; // false ⇒ |0⟩, true ⇒ |+⟩
+    for g in gates {
+        match *g {
+            Gate::H(qq) if qq == q => flipped = !flipped,
+            Gate::CNOT(c, _) if c == q => return !flipped,
+            Gate::CNOT(_, t) if t == q => return flipped,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Symmetric check for `tok_plus(q)` — starts at |+⟩ parity.
+fn tok_plus_can_absorb(gates: &[Gate], q: Qubit) -> bool {
+    let mut flipped = true; // start at |+⟩
+    for g in gates {
+        match *g {
+            Gate::H(qq) if qq == q => flipped = !flipped,
+            Gate::CNOT(c, _) if c == q => return !flipped,
+            Gate::CNOT(_, t) if t == q => return flipped,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn circuit_to_expr(circuit: &Circuit) -> RecExpr<QuantumCircuit> {
     let mut expr = RecExpr::default();
 
@@ -628,10 +659,19 @@ pub fn circuit_to_expr(circuit: &Circuit) -> RecExpr<QuantumCircuit> {
 
     // Prepend one state token per known initial state, in ascending qubit
     // order for determinism.
+    //
+    // Conservative emission for tok_zero / tok_plus: these are the only tokens
+    // with an absorb rule (R4 / R5). If the first CNOT wire-use of q makes the
+    // token die before it can absorb, emitting the token is a net negative —
+    // the kill rule burns scheduler budget via associativity rotations without
+    // producing a reduction, and on the 8-qubit encoder that costs two R6
+    // Form B fires. We skip emission in that case. tok_one / tok_minus have
+    // no absorb rule and are emitted unconditionally (empirically neutral).
     let mut tokens: Vec<(usize, QubitState)> = circuit.initial_states.iter()
         .filter_map(|(&q, s)| match s {
-            QubitState::Zero | QubitState::One | QubitState::Plus | QubitState::Minus
-                => Some((q, s.clone())),
+            QubitState::Zero if tok_zero_can_absorb(&circuit.gates, q) => Some((q, s.clone())),
+            QubitState::Plus if tok_plus_can_absorb(&circuit.gates, q) => Some((q, s.clone())),
+            QubitState::One | QubitState::Minus => Some((q, s.clone())),
             _ => None,
         })
         .collect();
